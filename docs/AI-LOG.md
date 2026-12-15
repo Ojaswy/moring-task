@@ -13,10 +13,13 @@ audit-verification design
 
 **What it got wrong**
 one AI agent proposed that /audit/verify should check only records since the last checkpoint by default. Their check 6 edits an old row, so that design would have missed it and lost points.
+
 **How I caught it**
 caught it as a conflict with check 6 while reading docs carefully
+
 **What I changed**
 a full check is the default, and the fast incremental check is an opt-in.
+
 ---
 
 
