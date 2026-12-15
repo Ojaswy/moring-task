@@ -25,3 +25,14 @@ The big choices, in plain words. The gateway's full design, with the reasoning b
 **Why:** One code path to test and explain, and crash recovery comes from the same rows.
 **Alternatives:** Separate paths for normal calls and background jobs, or a message queue.
 **Revisit if:** queue throughput needs to be separate from request latency.
+
+## D5: Tests start and kill their own gateways
+**Decision:** The test suite starts its own gateway and stub-tool processes, and hard-kills gateways to simulate a crash. All it needs is a Postgres address.
+**Why:** Crash safety is proven with a real kill, not a mock. The same tests run with or without Docker.
+**Alternatives:** Test only against the Compose gateway (a test can't kill it), or mock the database (that wouldn't prove the locking).
+**Revisit if:** the suite gets too slow to run often.
+
+## D6: Dev-only secrets in Compose, real ones in `.env`
+**Decision:** `docker-compose.yml` has clearly marked dev-only secrets, so one command works on any machine. A git-ignored `.env` overrides them and holds the OpenRouter key and the local test database address. The tests read that address from `.env` when it isn't set in the environment.
+**Why:** The brief requires one command to start everything, and a key committed to git stays in its history for good.
+**Revisit if:** this runs anywhere real.

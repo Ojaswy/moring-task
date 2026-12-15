@@ -1,0 +1,49 @@
+{
+  "tools": [
+    {
+      "name": "echo",
+      "url": "http://stubs:9000/echo",
+      "input_schema": {
+        "type": "object",
+        "properties": {"text": {"type": "string", "maxLength": 10000}},
+        "required": ["text"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "slow",
+      "url": "http://stubs:9000/slow",
+      "timeout_ms": 5000,
+      "input_schema": {
+        "type": "object",
+        "properties": {"delay_ms": {"type": "integer", "minimum": 0, "maximum": 60000}},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "flaky",
+      "url": "http://stubs:9000/flaky",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "fail_first": {"type": "integer", "minimum": 0},
+          "always_fail": {"type": "boolean"},
+          "reject": {"type": "boolean"}
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "pii",
+      "url": "http://stubs:9000/pii",
+      "input_schema": {
+        "type": "object",
+        "properties": {"customer_id": {"type": "string"}},
+        "additionalProperties": false
+      }
+    }
+  ],
+  "permissions": {
+    "demo-agent": ["echo", "slow", "flaky", "pii"]
+  }
+}

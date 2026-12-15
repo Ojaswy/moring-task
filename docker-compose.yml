@@ -1,0 +1,52 @@
+# One command starts everything:  docker compose up --build
+# One command runs the tests:      docker compose run --rm tests
+# Secrets below are dev-only defaults; set real ones in .env (git-ignored) to override.
+
+x-gateway-env: &gateway-env
+  DATABASE_URL: postgresql://gateway:gateway@db:5432/gateway
+  AUDIT_KEY: ${AUDIT_KEY:-dev-only-audit-key}
+  ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-only-admin-token}
+  TOOL_TIMEOUT_MS: ${TOOL_TIMEOUT_MS:-5000}
+  MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
+  BACKOFF_BASE_MS: ${BACKOFF_BASE_MS:-100}
+  RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-10}
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: gateway
+      POSTGRES_DB: gateway
+    volumes: [pgdata:/var/lib/postgresql/data]   # state survives restarts
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "gateway"]
+      interval: 2s
+      retries: 30
+
+  stubs:
+    build: ./submission
+    command: uvicorn stubs.app:app --host 0.0.0.0 --port 9000 --no-access-log
+    ports: ["9000:9000"]
+
+  gateway:
+    build: ./submission
+    command: uvicorn gateway.main:app --host 0.0.0.0 --port 8000 --no-access-log
+    environment:
+      <<: *gateway-env
+      SEED_FILE: seed.json
+    ports: ["8000:8000"]
+    depends_on:
+      db: {condition: service_healthy}
+      stubs: {condition: service_started}
+
+  tests:                       # starts its own gateway and stub processes, so it can kill them
+    build: ./submission
+    command: pytest -q
+    environment: *gateway-env
+    profiles: [test]
+    depends_on:
+      db: {condition: service_healthy}
+
+volumes:
+  pgdata:

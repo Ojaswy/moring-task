@@ -2,7 +2,7 @@
 
 - **Setup:** FastAPI, Postgres, a stub app with 5 tools plus `echo` (always 200, cap ≥ 10), and a webhook receiver.
   - `docker compose up` starts it. `docker compose run --rm tests` runs the tests.
-  - `GET /health` and `GET /metrics` (per-tool p50/p95). Logs are JSON and carry a request ID.
+  - `GET /health`. Logs are JSON lines carrying a request ID; every tool attempt logs `tool_ms`, which covers latency per tool.
 - **All state lives in Postgres.** Nothing is kept in memory, so it stays correct after a restart and with several processes.
 - **Environment settings:** timeouts, attempts, backoff, rate limit, body size and depth, breaker, approval TTL, webhook allowlist, database URL. Secrets: `AUDIT_KEY`, `CREDENTIAL_KEY`, `WEBHOOK_SECRET`, `ADMIN_TOKEN`.
 
@@ -10,7 +10,7 @@
 - **`tools`:** url, input/output schema, risk, `max_in_flight`, `timeout_ms`, `filters` (jsonb), breaker (`failures`, `open_until`), `credential_enc`.
 - **`permissions`:** (agent, tool). Comes from a seed file or an admin endpoint that needs `ADMIN_TOKEN`, so agents can't register tools.
 - **`calls`:** one row per call.
-  - Columns: agent, tool, `idem_key`, `request_hash`, raw `input` (never logged or returned), `state`, `attempts`, `lease_until`, `deadline`, masked `result`, webhook and approval columns.
+  - Columns: agent, tool, `idem_key`, `request_hash`, raw `input` (never logged or returned), `state`, `attempts`, `lease_until`, `next_attempt_at`, and the final `response` stored as sent text, so replays match byte for byte. Webhook and approval columns come with features 9 and 10.
   - UNIQUE (agent, `idem_key`).
 - **`audit`:** `seq` (no gaps), `ts_us`, agent, tool, `call_id`, `event`, `body` (canonical JSON stored as text), `prev_mac` (UNIQUE), `mac`.
   - Only text and bigint columns, so stored bytes hash the same on every read.
@@ -28,24 +28,26 @@
 ## 3. No double runs
 - **States:** `pending_approval → pending → running → succeeded | failed | rejected`. `attempts` counts HTTP requests actually sent, which the chat says they check.
 - **Idempotency key:** required, scoped to the agent.
-  - The insert uses `ON CONFLICT DO NOTHING`. A duplicate gets the original response: sync duplicates wait until the call's `deadline`, and a 202 is just `{call_id}`.
+  - The insert uses `ON CONFLICT DO NOTHING`. A duplicate gets the original response: sync duplicates wait up to the longest a call can take (every attempt's lease plus every backoff), and a 202 is just `{call_id}`.
   - Same key with different input → 422, and nothing runs.
   - 429 and 503 roll back, so the key stays free.
 - **Write-ahead:** a call is committed as `running` before the request leaves, inline for a sync first attempt.
   - Retries and async calls use one atomic claim: `UPDATE … WHERE state='pending'`. The winner runs the attempt; everyone else waits.
 - **Fenced finish:** `UPDATE … WHERE state='running' AND attempts=$n`. If the handler and the crash sweeper race, the loser updates 0 rows and drops its result.
-- **After a crash** (the loop runs at startup, then every second): `pending` calls run. `running` calls past their lease (timeout plus margin) become `failed: interrupted` and are never re-sent.
+- **After a crash** (the loop runs at startup, then every `LOOP_INTERVAL_MS`): `pending` calls run. `running` calls past their lease (timeout plus margin) become `failed: interrupted` and are never re-sent.
 - **Timeouts retry, crashes don't.** Feature 4 requires timeout retries, and each attempt sends `Idempotency-Key: <call_id>` to the tool. After a crash we choose at most once: if the tool committed but we died, the result is 1 effect, 1 attempt, `interrupted`.
 
 ## 4. Audit chain
-- **Recorded:** admitted calls (who, tool, masked input, outcome, timestamps, attempts, filter actions), filter blocks, 403s and approval events.
-  - 400, 413, 422, 429 and 503 responses go to the logs only, so junk floods never take the chain lock.
+- **Recorded:** admitted calls (who, tool, input, outcome, timestamps, attempts, filter actions), filter blocks, 403s for registered tools, and approval events.
+  - The outcome excludes the tool's result, which can hold personal data. Input gets masked once feature 8 exists.
+  - 400, 413, 422, 429, 503 and 403s for unknown tools go to the logs only, so junk floods never take the chain lock.
 - **`mac = HMAC(AUDIT_KEY, canonical JSON including prev_mac)`.** The key isn't in the database, so SQL access can't re-sign an edited chain. A plain hash can be recomputed.
 - **No forks:** the append happens in the finish transaction under `audit_head FOR UPDATE`, taken last, with `seq = head + 1`. `UNIQUE(prev_mac)` backs this up.
 - **`/audit/verify`** returns `ok` or the first broken `seq`:
   - MAC mismatch → the record was edited.
   - Gap → a middle record was deleted.
   - Last record doesn't match the head → newest records were deleted.
+  - Head missing → the whole log was wiped. A restart won't start a fresh chain while calls exist.
 - **Why no gaps:** numbering under the lock makes `seq` order match commit order, so deletions show up and pages stay stable. A Postgres sequence would skip numbers on rollback.
 - **Personal data:** only masked values are stored. No raw hash either, because a phone number's hash can be brute-forced.
 - **Limit:** restoring the whole database from an older copy still verifies. Catching that needs a checkpoint outside the database.
@@ -115,6 +117,22 @@
   - An in-flight duplicate waits and returns the original response.
   - The load test keeps the rate limit on: 2,000 agents at about 6 calls a minute each.
   - Verify covers edits, deleted middle records and deleted newest records. A full database rollback needs an outside checkpoint.
+- **After code review (features 1–6):**
+  - Audit records leave out tool results.
+  - A 403 is audited only for registered tools.
+  - An agent's `GET /tools` lists only the tools it may call.
+  - Verify reports a wiped log.
+  - Input that Postgres can't store (NUL characters, NaN) gets a 422.
+  - Per-tool latency is a log line rather than a `/metrics` endpoint.
 
 ## What I've proven
-_At the end: each feature, its points, and the test that proves it._
+
+| # | Feature | Pts | Proven by (`submission/tests/`) |
+|---|---|---|---|
+| 1 | Tool registry | 4 | `test_registry.py`: check 8 (a bad field is named; the tool is never called) |
+| 2 | Policy engine | 10 | `test_policy.py`: check 9; check 1 (exactly 10 of 50, across two gateways); still exact after a restart |
+| 3 | Idempotency | 10 | `test_idempotency.py`: check 2 (identical replies during and after; 1 attempt); 8 simultaneous first requests run once |
+| 4 | Retries | 6 | `test_retries.py`: check 3 (growing waits; every call finishes); check 4 (timeout fires, gateway stays responsive); 4xx not retried |
+| 5 | Crash safety | 10 | `test_crash.py`: check 5 (real kill mid-call → interrupted, 1 attempt); a kill during backoff resumes and runs once |
+| 6 | Audit chain | 10 | `test_audit.py`: checks 6, 7, 20; two gateways writing at once never fork; a wiped log is reported |
+| | **Total so far** | **50** | 32 tests, real Postgres, real process kills |
