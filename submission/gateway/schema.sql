@@ -4,7 +4,8 @@ CREATE TABLE IF NOT EXISTS tools (
     name         text PRIMARY KEY,
     url          text NOT NULL,
     input_schema jsonb NOT NULL,
-    timeout_ms   int CHECK (timeout_ms > 0)          -- NULL: use TOOL_TIMEOUT_MS
+    timeout_ms   int CHECK (timeout_ms > 0),         -- NULL: use TOOL_TIMEOUT_MS
+    filters      jsonb                               -- NULL: the default filters (filters.DEFAULTS)
 );
 
 CREATE TABLE IF NOT EXISTS permissions (
@@ -27,6 +28,7 @@ CREATE TABLE IF NOT EXISTS calls (
     next_attempt_at timestamptz,                      -- while pending between retries
     response_status int,                              -- the final reply, stored as sent,
     response        text,                             -- so every replay matches byte for byte
+    filter_actions  jsonb NOT NULL DEFAULT '[]',      -- what the filters flagged or changed, for audit and warnings
     created_at      timestamptz NOT NULL DEFAULT clock_timestamp(),
     finished_at     timestamptz,
     UNIQUE (agent_id, idem_key)

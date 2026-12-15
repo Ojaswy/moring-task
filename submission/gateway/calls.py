@@ -1,5 +1,5 @@
 """A call's life: admit it, run its attempts, record the outcome, recover after a crash.
-Features 2 (rate limit), 3 (idempotency), 4 (retries) and 5 (crash safety).
+Features 2 (rate limit), 3 (idempotency), 4 (retries) and 5 (crash safety); output filters (8) run here too.
 
 States: pending -> running -> succeeded | failed. `running` means a request may be at the tool.
 `attempts` counts requests started: it goes up when an attempt is claimed, just before sending.
@@ -18,9 +18,9 @@ from typing import Any
 import asyncpg
 import httpx
 
-from gateway import audit
+from gateway import audit, filters
 from gateway.config import Settings
-from gateway.registry import Tool, storable
+from gateway.registry import Tool, storable, tool_from_row
 
 log = logging.getLogger("gateway.calls")
 RATE_WINDOW_S = 60
@@ -54,6 +54,7 @@ class Outcome:
     result: Any = None
     error: str = ""                             # timeout | connection_error | tool_error | tool_rejected | ...
     detail: str = ""
+    actions: tuple = ()                         # what the output filters flagged, changed or blocked
 
 
 INTERRUPTED = Outcome(ok=False, error="interrupted",
@@ -81,7 +82,8 @@ def max_call_seconds(settings: Settings, tool: Tool) -> float:
 
 # --- Admission: replay check, then rate limit, then insert, in one transaction ---------------
 
-async def admit(ctx: Ctx, agent_id: str, tool: Tool, idem_key: str, tool_input: dict) -> Admitted | Reply:
+async def admit(ctx: Ctx, agent_id: str, tool: Tool, idem_key: str, tool_input: dict,
+                input_actions: list[dict]) -> Admitted | Reply:
     digest = request_hash(tool.name, tool_input)
     async with ctx.pool.acquire() as conn, conn.transaction():
         # One lock per (agent, tool) makes "count, then insert" exact under concurrency.
@@ -95,7 +97,8 @@ async def admit(ctx: Ctx, agent_id: str, tool: Tool, idem_key: str, tool_input: 
                                    f"per {RATE_WINDOW_S}s for this agent and tool.",
                                    headers={"Retry-After": str(retry_after)})
             call_id = uuid.uuid4()
-            if await _insert_running(conn, call_id, agent_id, tool, idem_key, digest, tool_input, ctx.settings):
+            if await _insert_running(conn, call_id, agent_id, tool, idem_key, digest, tool_input, input_actions,
+                                     ctx.settings):
                 return Admitted(call_id, new=True)
             existing = await _find(conn, agent_id, idem_key)  # same key raced in through another tool
     if existing["request_hash"] != digest:
@@ -123,13 +126,13 @@ async def _rate_window(conn: asyncpg.Connection, agent_id: str, tool: str) -> tu
 
 
 async def _insert_running(conn: asyncpg.Connection, call_id: uuid.UUID, agent_id: str, tool: Tool, idem_key: str,
-                          digest: str, tool_input: dict, settings: Settings) -> bool:
+                          digest: str, tool_input: dict, input_actions: list[dict], settings: Settings) -> bool:
     """Write-ahead: the row says `running` (attempt 1) before any request leaves."""
     inserted = await conn.fetchval(
-        "INSERT INTO calls (id, agent_id, tool, idem_key, request_hash, input, state, attempts, lease_until)"
-        " VALUES ($1, $2, $3, $4, $5, $6, 'running', 1, clock_timestamp() + make_interval(secs => $7))"
+        "INSERT INTO calls (id, agent_id, tool, idem_key, request_hash, input, filter_actions, state, attempts,"
+        " lease_until) VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', 1, clock_timestamp() + make_interval(secs => $8))"
         " ON CONFLICT (agent_id, idem_key) DO NOTHING RETURNING id",
-        call_id, agent_id, tool.name, idem_key, digest, tool_input, lease_seconds(settings, tool),
+        call_id, agent_id, tool.name, idem_key, digest, tool_input, input_actions, lease_seconds(settings, tool),
     )
     return inserted is not None
 
@@ -141,6 +144,8 @@ async def run(ctx: Ctx, call_id: uuid.UUID, tool: Tool, tool_input: dict, attemp
     The caller must hold the claim for `attempt` (state = running, attempts = attempt)."""
     while True:
         outcome = await _send(ctx, tool, call_id, tool_input, attempt)
+        if outcome.ok:
+            outcome = await _filter_output(tool, outcome)
         if outcome.ok or not outcome.retry or attempt >= ctx.settings.max_attempts:
             await finish(ctx, call_id, attempt, outcome)
             return
@@ -159,10 +164,7 @@ async def _send(ctx: Ctx, tool: Tool, call_id: uuid.UUID, tool_input: dict, atte
         # A hard deadline for the whole attempt: httpx timeouts apply per read, so a tool
         # that trickles bytes would never trip them.
         async with asyncio.timeout(tool.timeout_ms / 1000):
-            response = await ctx.http.post(
-                tool.url, json=tool_input, headers={"Idempotency-Key": str(call_id), "X-Attempt": str(attempt)},
-            )
-        outcome = _judge(response)
+            outcome = await _post(ctx, tool, call_id, tool_input, attempt)
     except TimeoutError:
         outcome = Outcome(ok=False, retry=True, error="timeout", detail=f"No answer within {tool.timeout_ms} ms.")
     except httpx.TransportError as error:
@@ -176,18 +178,39 @@ async def _send(ctx: Ctx, tool: Tool, call_id: uuid.UUID, tool_input: dict, atte
     return outcome
 
 
-def _judge(response: httpx.Response) -> Outcome:
-    if response.status_code >= 500:
-        return Outcome(ok=False, retry=True, error="tool_error", detail=f"Tool answered HTTP {response.status_code}.")
-    if response.status_code >= 400:  # the input is wrong for the tool; trying again won't help
-        return Outcome(ok=False, error="tool_rejected", detail=f"Tool answered HTTP {response.status_code}.")
+async def _post(ctx: Ctx, tool: Tool, call_id: uuid.UUID, tool_input: dict, attempt: int) -> Outcome:
+    """One HTTP request. The reply is read with a byte cap, so a huge answer can't fill memory."""
+    headers = {"Idempotency-Key": str(call_id), "X-Attempt": str(attempt)}
+    async with ctx.http.stream("POST", tool.url, json=tool_input, headers=headers) as response:
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            body += chunk
+            if len(body) > ctx.settings.max_output_bytes:
+                return Outcome(ok=False, error="bad_tool_output",
+                               detail=f"Tool output is over {ctx.settings.max_output_bytes} bytes.")
+        return _judge(response.status_code, bytes(body))
+
+
+def _judge(status: int, body: bytes) -> Outcome:
+    if status >= 500:
+        return Outcome(ok=False, retry=True, error="tool_error", detail=f"Tool answered HTTP {status}.")
+    if status >= 400:  # the input is wrong for the tool; trying again won't help
+        return Outcome(ok=False, error="tool_rejected", detail=f"Tool answered HTTP {status}.")
     try:
-        result = response.json()
-    except ValueError:
-        return Outcome(ok=False, error="bad_tool_output", detail="Tool answered with something that isn't JSON.")
+        result = json.loads(body)
+    except (ValueError, RecursionError):    # RecursionError: nested too deeply to parse
+        return Outcome(ok=False, error="bad_tool_output", detail="Tool answered with something that isn't usable JSON.")
     if not storable(result):
         return Outcome(ok=False, error="bad_tool_output", detail="Tool output holds NaN, NUL or invalid text.")
     return Outcome(ok=True, result=result)
+
+
+async def _filter_output(tool: Tool, outcome: Outcome) -> Outcome:
+    """Output filters see the result before it's stored or returned. A block is final: no retry."""
+    result, actions, blocked = await filters.run_filters(filters.specs(tool.filters, "output"), outcome.result)
+    if blocked:
+        return Outcome(ok=False, error="output_blocked", detail=actions[-1]["reason"], actions=tuple(actions))
+    return Outcome(ok=True, result=result, actions=tuple(actions))
 
 
 async def _release(ctx: Ctx, call_id: uuid.UUID, attempt: int, delay_s: float) -> bool:
@@ -212,32 +235,43 @@ async def claim(ctx: Ctx, call_id: uuid.UUID, tool: Tool) -> int | None:
 
 async def finish(ctx: Ctx, call_id: uuid.UUID, attempt: int, outcome: Outcome) -> bool:
     """Store the final reply and its audit record in one transaction. False if someone else finished first."""
-    state, status, payload = _render(call_id, attempt, outcome)
     async with ctx.pool.acquire() as conn, conn.transaction():
-        row = await conn.fetchrow(
-            "UPDATE calls SET state = $3, response_status = $4, response = $5, lease_until = NULL,"
-            " finished_at = clock_timestamp() WHERE id = $1 AND state = 'running' AND attempts = $2"
-            " RETURNING agent_id, tool, input, created_at, finished_at",
-            call_id, attempt, state, status, json.dumps(payload),
+        row = await conn.fetchrow(  # the fence: only the holder of this attempt gets the row
+            "SELECT agent_id, tool, input, filter_actions, created_at FROM calls"
+            " WHERE id = $1 AND state = 'running' AND attempts = $2 FOR UPDATE",
+            call_id, attempt,
         )
         if row is None:
             return False
-        # The tool's result stays out of the audit log: it can hold personal data (DESIGN §4).
+        actions = [*row["filter_actions"], *outcome.actions]
+        state, status, payload = _render(call_id, attempt, outcome, actions)
+        finished_at = await conn.fetchval(
+            "UPDATE calls SET state = $2, response_status = $3, response = $4, filter_actions = $5,"
+            " lease_until = NULL, finished_at = clock_timestamp() WHERE id = $1 RETURNING finished_at",
+            call_id, state, status, json.dumps(payload), actions,
+        )
+        # Personal data stays out of the audit log: the input is masked and the tool's result left out.
         outcome_only = {key: value for key, value in payload.items() if key != "result"}
         await audit.append(
             conn, ctx.settings.audit_key, event=f"call_{state}", agent_id=row["agent_id"], tool=row["tool"],
-            call_id=str(call_id), body={"input": row["input"], "attempts": attempt, "outcome": outcome_only,
-                                        "created_at": row["created_at"], "finished_at": row["finished_at"]},
+            call_id=str(call_id), body={"input": filters.mask(row["input"]), "attempts": attempt,
+                                        "outcome": outcome_only, "created_at": row["created_at"],
+                                        "finished_at": finished_at},
         )
     return True
 
 
-def _render(call_id: uuid.UUID, attempts: int, outcome: Outcome) -> tuple[str, int, dict]:
+def _render(call_id: uuid.UUID, attempts: int, outcome: Outcome, actions: list[dict]) -> tuple[str, int, dict]:
     if outcome.ok:
-        return "succeeded", 200, {"call_id": str(call_id), "state": "succeeded", "attempts": attempts,
-                                  "result": outcome.result}
-    return "failed", 502, {"call_id": str(call_id), "state": "failed", "attempts": attempts,
-                           "error": {"code": outcome.error, "message": outcome.detail}}
+        state, status = "succeeded", 200
+        payload = {"call_id": str(call_id), "state": state, "attempts": attempts, "result": outcome.result}
+    else:
+        state, status = "failed", 502
+        payload = {"call_id": str(call_id), "state": state, "attempts": attempts,
+                   "error": {"code": outcome.error, "message": outcome.detail}}
+    if actions:
+        payload["filters"] = actions        # what the safety filters flagged, changed or blocked
+    return state, status, payload
 
 
 async def wait_for_reply(ctx: Ctx, call_id: uuid.UUID, max_wait_s: float) -> Reply:
@@ -262,10 +296,10 @@ async def recover(ctx: Ctx, tasks: asyncio.TaskGroup) -> None:
     ):
         await finish(ctx, row["id"], row["attempts"], INTERRUPTED)
     for row in await ctx.pool.fetch(
-        "SELECT c.id, c.input, t.name, t.url, t.input_schema, t.timeout_ms FROM calls c"
+        "SELECT c.id, c.input, t.name, t.url, t.input_schema, t.timeout_ms, t.filters FROM calls c"
         " JOIN tools t ON t.name = c.tool WHERE c.state = 'pending' AND c.next_attempt_at <= clock_timestamp()"
     ):
-        tool = Tool(row["name"], row["url"], row["input_schema"], row["timeout_ms"] or ctx.settings.tool_timeout_ms)
+        tool = tool_from_row(row, ctx.settings.tool_timeout_ms)
         attempt = await claim(ctx, row["id"], tool)
         if attempt is not None:
             tasks.create_task(_logged(run(ctx, row["id"], tool, row["input"], attempt)))

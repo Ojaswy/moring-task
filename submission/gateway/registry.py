@@ -15,6 +15,12 @@ class Tool:
     url: str
     input_schema: dict
     timeout_ms: int
+    filters: dict | None = None     # None: the default filters (filters.DEFAULTS)
+
+
+def tool_from_row(row: asyncpg.Record, default_timeout_ms: int) -> Tool:
+    return Tool(row["name"], row["url"], row["input_schema"], row["timeout_ms"] or default_timeout_ms,
+                row["filters"])
 
 
 def schema_error(schema: dict) -> str | None:
@@ -32,23 +38,24 @@ def _validator(schema_json: str) -> Draft202012Validator:
     return Draft202012Validator(json.loads(schema_json))
 
 
-def _strings(value: object):
+def strings(value: object):
+    """Every string in a JSON value, keys included, at any depth."""
     if isinstance(value, str):
         yield value
     elif isinstance(value, dict):
         for key, item in value.items():
             yield key
-            yield from _strings(item)
+            yield from strings(item)
     elif isinstance(value, list):
         for item in value:
-            yield from _strings(item)
+            yield from strings(item)
 
 
 def storable(value: object) -> bool:
     """False for JSON that Postgres jsonb or strict JSON can't hold: NaN/Infinity, NUL, lone surrogates."""
     try:
         json.dumps(value, allow_nan=False)
-        for text in _strings(value):
+        for text in strings(value):
             text.encode("utf-8")
             if "\x00" in text:
                 return False
@@ -68,11 +75,12 @@ def input_problem(schema: dict, value: object) -> tuple[str, str] | None:
     return "/" + "/".join(map(str, path)), error.message
 
 
-async def upsert_tool(pool: asyncpg.Pool, name: str, url: str, input_schema: dict, timeout_ms: int | None) -> None:
+async def upsert_tool(pool: asyncpg.Pool, name: str, url: str, input_schema: dict, timeout_ms: int | None,
+                      filters: dict | None) -> None:
     await pool.execute(
-        "INSERT INTO tools (name, url, input_schema, timeout_ms) VALUES ($1, $2, $3, $4)"
-        " ON CONFLICT (name) DO UPDATE SET url = $2, input_schema = $3, timeout_ms = $4",
-        name, url, input_schema, timeout_ms,
+        "INSERT INTO tools (name, url, input_schema, timeout_ms, filters) VALUES ($1, $2, $3, $4, $5)"
+        " ON CONFLICT (name) DO UPDATE SET url = $2, input_schema = $3, timeout_ms = $4, filters = $5",
+        name, url, input_schema, timeout_ms, filters,
     )
 
 
@@ -110,10 +118,8 @@ async def set_permissions(pool: asyncpg.Pool, agent_id: str, tools: list[str]) -
 async def permitted_tool(pool: asyncpg.Pool, agent_id: str, name: str, default_timeout_ms: int) -> Tool | None:
     """The tool, if this agent may call it. Unknown and forbidden look the same, on purpose."""
     row = await pool.fetchrow(
-        "SELECT t.name, t.url, t.input_schema, t.timeout_ms FROM tools t"
+        "SELECT t.name, t.url, t.input_schema, t.timeout_ms, t.filters FROM tools t"
         " JOIN permissions p ON p.tool = t.name WHERE p.agent_id = $1 AND t.name = $2",
         agent_id, name,
     )
-    if row is None:
-        return None
-    return Tool(row["name"], row["url"], row["input_schema"], row["timeout_ms"] or default_timeout_ms)
+    return None if row is None else tool_from_row(row, default_timeout_ms)

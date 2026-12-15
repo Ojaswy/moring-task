@@ -124,10 +124,10 @@ def _register_test_tools(gateway_url: str, stubs_url: str) -> None:
     """The seed tools under a t_ prefix, pointing at this run's stubs, plus two for failure cases."""
     def register(name: str, schema_of: str, url: str, timeout_ms: int | None = None) -> None:
         body = {"name": name, "url": url, "input_schema": SEED_TOOLS[schema_of]["input_schema"],
-                "timeout_ms": timeout_ms}
+                "timeout_ms": timeout_ms, "filters": SEED_TOOLS[schema_of].get("filters")}
         httpx.post(f"{gateway_url}/tools", json=body, headers=ADMIN).raise_for_status()
 
-    for stub in ("echo", "flaky", "pii"):
+    for stub in ("echo", "flaky", "pii", "hostile"):
         register(f"t_{stub}", stub, f"{stubs_url}/{stub}")
     register("t_slow", "slow", f"{stubs_url}/slow", timeout_ms=2000)
     register("t_slow_short", "slow", f"{stubs_url}/slow", timeout_ms=300)

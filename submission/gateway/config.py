@@ -28,6 +28,9 @@ class Settings:
     rate_limit_per_min: int   # per agent, per tool
     lease_margin_ms: int      # grace after a deadline before a `running` call counts as crashed
     loop_interval_ms: int     # how often the recovery loop runs
+    max_body_bytes: int       # request bodies larger than this are refused unread
+    max_depth: int            # ... and so are bodies nested deeper than this
+    max_output_bytes: int     # tool replies are cut off and refused past this
     seed_file: str | None
 
 
@@ -42,5 +45,8 @@ def load() -> Settings:
         rate_limit_per_min=_positive_int("RATE_LIMIT_PER_MIN", 10),
         lease_margin_ms=_positive_int("LEASE_MARGIN_MS", 2000),
         loop_interval_ms=_positive_int("LOOP_INTERVAL_MS", 500),
+        max_body_bytes=_positive_int("MAX_BODY_BYTES", 65536),
+        max_depth=_positive_int("MAX_DEPTH", 32),
+        max_output_bytes=_positive_int("MAX_OUTPUT_BYTES", 1048576),
         seed_file=os.environ.get("SEED_FILE") or None,
     )

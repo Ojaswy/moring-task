@@ -36,3 +36,15 @@ The big choices, in plain words. The gateway's full design, with the reasoning b
 **Decision:** `docker-compose.yml` has clearly marked dev-only secrets, so one command works on any machine. A git-ignored `.env` overrides them and holds the OpenRouter key and the local test database address. The tests read that address from `.env` when it isn't set in the environment.
 **Why:** The brief requires one command to start everything, and a key committed to git stays in its history for good.
 **Revisit if:** this runs anywhere real.
+
+## D7: The demo agent uses free OpenRouter models, with a fallback
+**Decision:** The primary model is `nvidia/nemotron-3-ultra-550b-a55b:free`, with `meta/muse-ember-1.1:free` listed as a fallback in the same request. Both can be changed with `OPENROUTER_MODELS`. Each tool's description lives in its JSON Schema's own `description` keyword, so the registry needed no new column.
+**Why:** In a one-task test of four free models, two were rate-limited by their providers and these two made the exact right tool call. The free tier counts requests (about 50 a day), so the agent saves requests rather than tokens. Prompt caching wouldn't help.
+**Alternatives:** Paid Claude models (more reliable, but cost money), or a fixed curl script (deterministic, but it isn't an agent).
+**Revisit if:** the free models change or keep returning 429 during rehearsal.
+
+## D8: Safety filters are data, with secure defaults; the size limit is always on
+**Decision:** Each filter is one function in `filters.py`. Each tool lists its filters in a `filters` config, and tools without one get the defaults (URL guard and injection check in; output check and masking out). The size limit isn't configurable per tool, and always runs first.
+**Why:** Changing a tool's filters is a data change, and adding a filter is one function. A new tool is protected until someone deliberately turns protection off. The size limit protects the gateway itself, so no tool should be able to switch it off.
+**Alternatives:** Filters as middleware (harder to configure per tool), or every filter opt-in (an unconfigured tool would be unprotected).
+**Revisit if:** a tool legitimately needs bodies larger than `MAX_BODY_BYTES`.

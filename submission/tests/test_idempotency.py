@@ -53,7 +53,8 @@ def test_the_same_key_with_different_input_is_refused_and_not_run(gateway, stubs
 def test_the_same_key_on_another_tool_is_refused(gateway):
     agent, key = new_agent(gateway, "t_echo", "t_pii"), uuid.uuid4().hex
     assert call(gateway.url, agent, "t_echo", {"text": "a"}, key=key).status_code == 200
-    assert call(gateway.url, agent, "t_pii", {}, key=key).status_code == 422
+    reused = call(gateway.url, agent, "t_pii", {"customer_id": "C-1"}, key=key)
+    assert (reused.status_code, reused.json()["error"]["code"]) == (422, "idempotency_key_reused")
 
 
 def test_keys_belong_to_one_agent(gateway):

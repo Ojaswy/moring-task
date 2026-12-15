@@ -62,17 +62,31 @@
 - **The slow stub stops on disconnect**, so a timeout can't push the tool over its cap. A real tool might keep working after we hang up; we state that openly.
 
 ## 6. Safety filters
-- **Shape:** one function each in `filters.py`, `(value, cfg) → allow | flag | modify | block`, plus a reason. All are listed in one dict.
+- **Shape:** one async function each in `filters.py`, `(value, config) → Verdict(allow | flag | modify | block, reason)`. All are listed in one dict, `FILTERS`.
   - Adding a filter = one function + one dict line + one entry in the tool's config.
-- **Per tool:** the tool's `filters` config chooses its filters and whether each blocks or flags.
-  - Fail closed: an error or an unknown filter name blocks the call.
-  - Every action goes into the audit record.
-- **Size limit:** bytes and depth, checked on the raw body before parsing (Python's JSON parser crashes on deep nesting). Misses: many small calls; the rate limit covers those.
-- **URL guard:** URLs in the input, and webhook URLs. Allows only http(s), normalizes IP forms, resolves the host asynchronously, then blocks private, loopback, link-local, metadata and IPv6 addresses. Misses: DNS rebinding and redirects.
-- **Injection check:** flags path traversal, shell and SQL patterns. Misses: encoded payloads. False positives: names like "O'Brien".
-- **Personal-data masking:** replaces emails with `[email]` and phone numbers with `[phone]`, in the result and the audit log. Misses: names, addresses and written-out forms. It may also mask ID numbers.
-- **Untrusted output:** a size cap, the tool's output schema, and phrases like "ignore previous instructions". A block returns 502; a flag adds `warnings`. Misses: paraphrased injections.
-- **Credential scrub:** always on, because a tool can echo its key back.
+- **Per tool:** the tool's `filters` column, `{"input": [...], "output": [...]}`, chooses its filters, in order, and their settings (`block`, `max_bytes`, `schema`).
+  - It's set at registration (`POST /tools`), so changing it needs no code change.
+  - A tool with no config gets the defaults: input `url_guard`, `injection_check`; output `untrusted_output`, `pii_mask`.
+  - Fail closed: an exception, or an unknown filter name, blocks the call. Unknown names are also refused at registration.
+  - Every action is recorded: a block as its own `call_blocked` audit record, and flags and changes in the call's audit record. The reply lists them under `filters`.
+- **Size limit:** always on, not per tool, because it protects the gateway itself.
+  - It checks bytes (`MAX_BODY_BYTES`, also for chunked bodies) and depth (`MAX_DEPTH`) on the raw body, before parsing. Python's JSON parser crashes on deep nesting.
+  - Tool replies are read with a byte cap too (`MAX_OUTPUT_BYTES`).
+  - Misses: many small calls; the rate limit covers those.
+- **URL guard:** URLs anywhere in the input (also %-decoded, and overlapping, so a URL inside a URL is checked), bare internal hosts like `127.0.0.1`, and later webhook URLs.
+  - Allows only http(s) and normalizes IP forms, including NAT64 and IPv4-mapped IPv6.
+  - Refuses backslashes and credentials in URLs, because parsers disagree about where those hosts end.
+  - Resolves names asynchronously, at most 10 URLs per input, then blocks anything that isn't globally routable.
+  - Misses: DNS rebinding, redirects the tool follows, and a URL split across fields.
+- **Injection check:** flags path traversal, shell and SQL patterns. Misses: encoded payloads. False positives: prose with semicolons.
+- **Performance:** every pattern can only start at the start of a word, so each scan is linear. The security review found crafted 60 KB strings that took 4–10 s; they now take milliseconds.
+- **Personal-data masking:** replaces emails with `[email]` and phone numbers with `[phone]` in the result. The audit log always stores masked input and never the result. Misses: names, addresses, written-out forms and bare digit runs. It deliberately skips dates.
+- **Untrusted output:** a size limit, an expected output schema (from the filter's config), and phrases like "ignore previous instructions".
+  - A wrong shape or size returns 502 `output_blocked`. The reason gives only where the shape broke, never the output itself.
+  - Instructions are flagged unless the config says block.
+  - The reply lists what was flagged or changed under `filters`.
+  - Misses: paraphrased or translated injections.
+- **Credential scrub:** comes with feature 11 (always on, because a tool can echo its key back).
 
 ## 7. Order of checks
 1. **Size and depth → 413.** Cheapest check, and it protects the rest.
@@ -117,6 +131,19 @@
   - An in-flight duplicate waits and returns the original response.
   - The load test keeps the rate limit on: 2,000 agents at about 6 calls a minute each.
   - Verify covers edits, deleted middle records and deleted newest records. A full database rollback needs an outside checkpoint.
+- **Feature 8, as built:**
+  - The size limit is global and always on, not per tool.
+  - A size block is audited when the agent may use the tool, and logged otherwise.
+  - The output schema lives in the `untrusted_output` filter's config, not in a new registry column.
+  - The hostile stub tool shows a per-tool config: an expected shape and a 20 KB limit.
+  - After the security review:
+    - All patterns now scan in linear time.
+    - Any unexpected verdict blocks the call.
+    - Bodies must be UTF-8.
+    - Block records hold the filter and reason, not the input.
+    - Keys are masked.
+    - A config for one side keeps the defaults on the other.
+    - Filter options are checked at registration.
 - **After code review (features 1–6):**
   - Audit records leave out tool results.
   - A 403 is audited only for registered tools.
@@ -135,4 +162,5 @@
 | 4 | Retries | 6 | `test_retries.py`: check 3 (growing waits; every call finishes); check 4 (timeout fires, gateway stays responsive); 4xx not retried |
 | 5 | Crash safety | 10 | `test_crash.py`: check 5 (real kill mid-call → interrupted, 1 attempt); a kill during backoff resumes and runs once |
 | 6 | Audit chain | 10 | `test_audit.py`: checks 6, 7, 20; two gateways writing at once never fork; a wiped log is reported |
-| | **Total so far** | **50** | 32 tests, real Postgres, real process kills |
+| 8 | Safety filters | 12 | `test_filters.py`: check 12 (31 internal-address forms and tricks blocked; the tool is never called); check 13 (masked in the reply, absent from the audit log); check 14 (hostile output flagged or blocked, and audited); check 15 (413 in under 2 s, gateway healthy, UTF-16 refused); fail closed, including bad verdicts; linear-time scanning; per-tool config |
+| | **Total so far** | **62** | 94 tests, real Postgres, real process kills |

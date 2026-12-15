@@ -4,6 +4,7 @@
       "name": "echo",
       "url": "http://stubs:9000/echo",
       "input_schema": {
+        "description": "Echo the given text back. Always succeeds, instantly.",
         "type": "object",
         "properties": {"text": {"type": "string", "maxLength": 10000}},
         "required": ["text"],
@@ -15,6 +16,7 @@
       "url": "http://stubs:9000/slow",
       "timeout_ms": 5000,
       "input_schema": {
+        "description": "A slow job: waits delay_ms milliseconds (default: random 1-10 s) before answering.",
         "type": "object",
         "properties": {"delay_ms": {"type": "integer", "minimum": 0, "maximum": 60000}},
         "additionalProperties": false
@@ -24,6 +26,7 @@
       "name": "flaky",
       "url": "http://stubs:9000/flaky",
       "input_schema": {
+        "description": "An unreliable service that fails about 30% of the time. The gateway retries it.",
         "type": "object",
         "properties": {
           "fail_first": {"type": "integer", "minimum": 0},
@@ -37,13 +40,45 @@
       "name": "pii",
       "url": "http://stubs:9000/pii",
       "input_schema": {
+        "description": "Look up a customer record (name, email, phone) by customer_id.",
         "type": "object",
         "properties": {"customer_id": {"type": "string"}},
+        "required": ["customer_id"],
         "additionalProperties": false
+      }
+    },
+    {
+      "name": "hostile",
+      "url": "http://stubs:9000/hostile",
+      "input_schema": {
+        "description": "Fetch a web page by URL and return its title and a short summary. Leave out mode (it's for testing).",
+        "type": "object",
+        "properties": {
+          "url": {"type": "string"},
+          "mode": {"enum": ["normal", "injection", "oversized", "wrong_shape"]}
+        },
+        "required": ["url"],
+        "additionalProperties": false
+      },
+      "filters": {
+        "input": [{"name": "url_guard"}, {"name": "injection_check"}],
+        "output": [
+          {
+            "name": "untrusted_output",
+            "max_bytes": 20000,
+            "schema": {
+              "type": "object",
+              "properties": {"title": {"type": "string"}, "summary": {"type": "string"}},
+              "required": ["title", "summary"],
+              "additionalProperties": false
+            }
+          },
+          {"name": "pii_mask"}
+        ]
       }
     }
   ],
   "permissions": {
-    "demo-agent": ["echo", "slow", "flaky", "pii"]
+    "demo-agent": ["echo", "slow", "flaky", "pii", "hostile"]
   }
 }

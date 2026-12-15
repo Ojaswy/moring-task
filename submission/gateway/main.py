@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import json
 import logging
+import os
 import re
 import secrets
 import time
@@ -17,7 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from gateway import audit, calls, config, db, registry
+from gateway import audit, calls, config, db, filters, registry
 
 AGENT_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -61,13 +62,18 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Agent tool gateway", lifespan=lifespan)
 
 
+SEED_STUBS = "http://stubs:9000"  # where seed.json expects the stubs; STUBS_URL overrides it outside Docker
+
+
 async def seed(pool, path: Path) -> None:
     """Load tools and permissions on first start only, so later admin changes survive restarts."""
     if await pool.fetchval("SELECT EXISTS (SELECT 1 FROM tools)"):
         return
-    data = json.loads(path.read_text())
+    stubs_url = os.environ.get("STUBS_URL", SEED_STUBS).rstrip("/")
+    data = json.loads(path.read_text().replace(SEED_STUBS, stubs_url))
     for tool in data["tools"]:
-        await registry.upsert_tool(pool, tool["name"], tool["url"], tool["input_schema"], tool.get("timeout_ms"))
+        await registry.upsert_tool(pool, tool["name"], tool["url"], tool["input_schema"], tool.get("timeout_ms"),
+                                   tool.get("filters"))
     for agent_id, tools in data["permissions"].items():
         await registry.set_permissions(pool, agent_id, tools)
 
@@ -129,6 +135,7 @@ class ToolIn(BaseModel):
     url: str = Field(pattern=r"^https?://")
     input_schema: dict
     timeout_ms: int | None = Field(default=None, gt=0, le=600_000)
+    filters: dict | None = None     # {"input": [...], "output": [...]}; leave out for the defaults
 
 
 @app.post("/tools", status_code=201)
@@ -137,7 +144,10 @@ async def register_tool(body: ToolIn, request: Request):
         return error(401, "admin_only", "Send a valid X-Admin-Token header.")
     if problem := registry.schema_error(body.input_schema):
         return error(400, "invalid_schema", problem)
-    await registry.upsert_tool(request.app.state.ctx.pool, body.name, body.url, body.input_schema, body.timeout_ms)
+    if body.filters is not None and (problem := filters.config_problem(body.filters)):
+        return error(400, "invalid_filters", problem)
+    await registry.upsert_tool(request.app.state.ctx.pool, body.name, body.url, body.input_schema, body.timeout_ms,
+                               body.filters)
     return {"name": body.name}
 
 
@@ -166,37 +176,72 @@ async def set_permissions(agent_id: str, body: PermissionsIn, request: Request):
     return {"agent_id": agent_id, "tools": sorted(set(body.tools))}
 
 
-class CallIn(BaseModel):
-    input: dict
+async def read_body(request: Request, limit: int) -> bytes | None:
+    """The raw body, or None as soon as it passes `limit` bytes: an oversized body is never held whole."""
+    if int(request.headers.get("content-length") or 0) > limit:
+        return None
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            return None
+    return bytes(body)
+
+
+async def blocked(ctx: calls.Ctx, status: int, agent_id: str, tool: registry.Tool | None, action: dict) -> Response:
+    """Refuse a call a filter blocked. Audited (filter and reason, not the input) when the agent may use
+    the tool; anything else is junk and goes to the logs only, so floods can't hold the audit lock."""
+    if tool is not None:
+        await audit.write(ctx.pool, ctx.settings.audit_key, event="call_blocked", agent_id=agent_id, tool=tool.name,
+                          call_id=None, body=action)
+    return error(status, "blocked_by_filter", action["reason"], filter=action["filter"])
 
 
 @app.post("/tools/{tool_name}/calls")
-async def call_tool(tool_name: str, body: CallIn, request: Request,
-                    x_agent_id: str = Header(), idempotency_key: str = Header()):
+async def call_tool(tool_name: str, request: Request, x_agent_id: str = Header(), idempotency_key: str = Header()):
     ctx: calls.Ctx = request.app.state.ctx
     if not AGENT_ID.fullmatch(x_agent_id):
         return error(400, "bad_agent_id", "X-Agent-Id is 1-128 characters: letters, digits and . _ : -")
     if not 1 <= len(idempotency_key) <= 255:
         return error(400, "bad_idempotency_key", "Idempotency-Key must be 1-255 characters.")
 
+    # Size limit first, on the raw bytes, before any other work (DESIGN §7).
+    settings = ctx.settings
+    raw = await read_body(request, settings.max_body_bytes)
+    if raw is None or filters.nesting_depth(raw, settings.max_depth) > settings.max_depth:
+        reason = (f"body is over {settings.max_body_bytes} bytes" if raw is None
+                  else f"body is nested deeper than {settings.max_depth} levels")
+        tool = await registry.permitted_tool(ctx.pool, x_agent_id, tool_name, settings.tool_timeout_ms)
+        return await blocked(ctx, 413, x_agent_id, tool, {"filter": "size_limit", "reason": reason})
+    try:  # UTF-8 only: json.loads would also take UTF-16, which slips past the byte-level depth check
+        envelope = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):     # ValueError includes bytes that aren't UTF-8
+        envelope = None
+    tool_input = envelope.get("input") if isinstance(envelope, dict) else None
+    if not isinstance(tool_input, dict):
+        return error(400, "bad_request", 'The body must be JSON like {"input": {...}}.')
+
     # Permission before schema: an agent without access learns nothing about the tool's fields.
-    tool = await registry.permitted_tool(ctx.pool, x_agent_id, tool_name, ctx.settings.tool_timeout_ms)
+    tool = await registry.permitted_tool(ctx.pool, x_agent_id, tool_name, settings.tool_timeout_ms)
     if tool is None:
         if TOOL_NAME.fullmatch(tool_name) and await registry.tool_exists(ctx.pool, tool_name):
-            await audit.write(ctx.pool, ctx.settings.audit_key, event="call_forbidden", agent_id=x_agent_id,
+            await audit.write(ctx.pool, settings.audit_key, event="call_forbidden", agent_id=x_agent_id,
                               tool=tool_name, call_id=None, body={"reason": "agent may not call this tool"})
         return error(403, "forbidden", "This agent may not call this tool.")
-    if problem := registry.input_problem(tool.input_schema, body.input):
+    if problem := registry.input_problem(tool.input_schema, tool_input):
         field_path, message = problem
         return error(422, "invalid_input", message, field=field_path)
-    if not registry.storable(body.input):
+    if not registry.storable(tool_input):
         return error(422, "invalid_input", "Input holds NaN, a NUL character or invalid text.")
+    tool_input, actions, was_blocked = await filters.run_filters(filters.specs(tool.filters, "input"), tool_input)
+    if was_blocked:
+        return await blocked(ctx, 400, x_agent_id, tool, actions[-1])
 
-    admitted = await calls.admit(ctx, x_agent_id, tool, idempotency_key, body.input)
+    admitted = await calls.admit(ctx, x_agent_id, tool, idempotency_key, tool_input, actions)
     if isinstance(admitted, calls.Reply):
         return send(admitted)
     if admitted.new:
-        await calls.run(ctx, admitted.call_id, tool, body.input, attempt=1)
+        await calls.run(ctx, admitted.call_id, tool, tool_input, attempt=1)
     return send(await calls.wait_for_reply(ctx, admitted.call_id, calls.max_call_seconds(ctx.settings, tool)))
 
 
