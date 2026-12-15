@@ -16,11 +16,12 @@ class Tool:
     input_schema: dict
     timeout_ms: int
     filters: dict | None = None     # None: the default filters (filters.DEFAULTS)
+    risk: str = "read"              # read | write | destructive (each call waits for approval)
 
 
 def tool_from_row(row: asyncpg.Record, default_timeout_ms: int) -> Tool:
     return Tool(row["name"], row["url"], row["input_schema"], row["timeout_ms"] or default_timeout_ms,
-                row["filters"])
+                row["filters"], row["risk"])
 
 
 def schema_error(schema: dict) -> str | None:
@@ -76,11 +77,11 @@ def input_problem(schema: dict, value: object) -> tuple[str, str] | None:
 
 
 async def upsert_tool(pool: asyncpg.Pool, name: str, url: str, input_schema: dict, timeout_ms: int | None,
-                      filters: dict | None) -> None:
+                      filters: dict | None, risk: str) -> None:
     await pool.execute(
-        "INSERT INTO tools (name, url, input_schema, timeout_ms, filters) VALUES ($1, $2, $3, $4, $5)"
-        " ON CONFLICT (name) DO UPDATE SET url = $2, input_schema = $3, timeout_ms = $4, filters = $5",
-        name, url, input_schema, timeout_ms, filters,
+        "INSERT INTO tools (name, url, input_schema, timeout_ms, filters, risk) VALUES ($1, $2, $3, $4, $5, $6)"
+        " ON CONFLICT (name) DO UPDATE SET url = $2, input_schema = $3, timeout_ms = $4, filters = $5, risk = $6",
+        name, url, input_schema, timeout_ms, filters, risk,
     )
 
 
@@ -118,7 +119,7 @@ async def set_permissions(pool: asyncpg.Pool, agent_id: str, tools: list[str]) -
 async def permitted_tool(pool: asyncpg.Pool, agent_id: str, name: str, default_timeout_ms: int) -> Tool | None:
     """The tool, if this agent may call it. Unknown and forbidden look the same, on purpose."""
     row = await pool.fetchrow(
-        "SELECT t.name, t.url, t.input_schema, t.timeout_ms, t.filters FROM tools t"
+        "SELECT t.name, t.url, t.input_schema, t.timeout_ms, t.filters, t.risk FROM tools t"
         " JOIN permissions p ON p.tool = t.name WHERE p.agent_id = $1 AND t.name = $2",
         agent_id, name,
     )

@@ -5,7 +5,9 @@ CREATE TABLE IF NOT EXISTS tools (
     url          text NOT NULL,
     input_schema jsonb NOT NULL,
     timeout_ms   int CHECK (timeout_ms > 0),         -- NULL: use TOOL_TIMEOUT_MS
-    filters      jsonb                               -- NULL: the default filters (filters.DEFAULTS)
+    filters      jsonb,                              -- NULL: the default filters (filters.DEFAULTS)
+    risk         text NOT NULL DEFAULT 'read'        -- destructive: each call waits for a person's approval
+                 CHECK (risk IN ('read', 'write', 'destructive'))
 );
 
 CREATE TABLE IF NOT EXISTS permissions (
@@ -22,10 +24,12 @@ CREATE TABLE IF NOT EXISTS calls (
     idem_key        text NOT NULL,
     request_hash    text NOT NULL,                    -- sha256 of tool + input: same key, other input -> 422
     input           jsonb NOT NULL,
-    state           text NOT NULL CHECK (state IN ('pending', 'running', 'succeeded', 'failed')),
+    state           text NOT NULL CHECK (state IN ('pending_approval', 'pending', 'running', 'succeeded', 'failed',
+                                                   'rejected')),
     attempts        int NOT NULL DEFAULT 0,           -- HTTP requests actually sent to the tool
     lease_until     timestamptz,                      -- while running; once past, the gateway died
     next_attempt_at timestamptz,                      -- while pending between retries
+    approval_expires_at timestamptz,                  -- while pending_approval; once past, the call is rejected
     response_status int,                              -- the final reply, stored as sent,
     response        text,                             -- so every replay matches byte for byte
     filter_actions  jsonb NOT NULL DEFAULT '[]',      -- what the filters flagged or changed, for audit and warnings
@@ -34,7 +38,7 @@ CREATE TABLE IF NOT EXISTS calls (
     UNIQUE (agent_id, idem_key)
 );
 CREATE INDEX IF NOT EXISTS calls_rate_window ON calls (agent_id, tool, created_at);
-CREATE INDEX IF NOT EXISTS calls_unfinished ON calls (state) WHERE state IN ('pending', 'running');
+CREATE INDEX IF NOT EXISTS calls_unfinished ON calls (state) WHERE state IN ('pending', 'running', 'pending_approval');
 
 -- Append-only and HMAC-chained. Only text and bigint, so stored values re-hash byte for byte.
 CREATE TABLE IF NOT EXISTS audit (
