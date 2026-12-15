@@ -18,7 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from gateway import audit, calls, config, db, filters, registry
+from gateway import audit, calls, config, credentials, db, filters, registry
 
 AGENT_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -159,6 +159,24 @@ async def list_tools(request: Request, x_agent_id: str | None = Header(default=N
     if x_agent_id is None or not AGENT_ID.fullmatch(x_agent_id):
         return error(401, "who_are_you", "Send X-Agent-Id (or X-Admin-Token) to list tools.")
     return {"tools": await registry.list_tools(request.app.state.ctx.pool, x_agent_id)}
+
+
+class CredentialIn(BaseModel):
+    credential: str
+
+
+@app.put("/tools/{tool_name}/credential")
+async def set_credential(tool_name: str, body: CredentialIn, request: Request):
+    """Write-only: nothing ever reads the credential back out, and replies never repeat it."""
+    if not is_admin(request):
+        return error(401, "admin_only", "Send a valid X-Admin-Token header.")
+    if not credentials.VALID.fullmatch(body.credential):
+        return error(400, "bad_credential", "A credential is 1-4096 visible ASCII characters, without spaces.")
+    ctx: calls.Ctx = request.app.state.ctx
+    token = credentials.encrypt(ctx.settings.credential_key, body.credential)
+    if not await credentials.save(ctx.pool, tool_name, token):
+        return error(404, "unknown_tool", f"No tool named {tool_name!r}.")
+    return {"name": tool_name}
 
 
 class PermissionsIn(BaseModel):

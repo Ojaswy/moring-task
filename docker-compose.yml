@@ -6,6 +6,7 @@ x-gateway-env: &gateway-env
   DATABASE_URL: postgresql://gateway:gateway@db:5432/gateway
   AUDIT_KEY: ${AUDIT_KEY:-dev-only-audit-key}
   ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-only-admin-token}
+  CREDENTIAL_KEY: ${CREDENTIAL_KEY:-dev-only-credential-key}
   TOOL_TIMEOUT_MS: ${TOOL_TIMEOUT_MS:-5000}
   MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
   BACKOFF_BASE_MS: ${BACKOFF_BASE_MS:-100}

@@ -16,7 +16,8 @@ effects: dict[str, list[str]] = defaultdict(list)     # tool -> the key of each 
 
 def received(tool: str, request: Request) -> str:
     key = request.headers.get("idempotency-key", "")
-    attempts[tool].append({"key": key, "attempt": request.headers.get("x-attempt"), "at": time.time()})
+    attempts[tool].append({"key": key, "attempt": request.headers.get("x-attempt"), "at": time.time(),
+                           "authorization": request.headers.get("authorization")})
     return key
 
 
@@ -89,8 +90,15 @@ async def hostile(request: Request):
     return page
 
 
+@app.post("/whoami")
+async def whoami(request: Request):
+    """Echoes back the Authorization header it received, like a careless tool: the gateway must scrub it."""
+    effects["whoami"].append(received("whoami", request))
+    return {"authorization": request.headers.get("authorization")}
+
+
 @app.get("/stats/{tool}")
 def stats(tool: str, key: str | None = None):
     seen = [hit for hit in attempts[tool] if key is None or hit["key"] == key]
     return {"attempts": len(seen), "effects": sum(1 for k in effects[tool] if key is None or k == key),
-            "times": [hit["at"] for hit in seen]}
+            "times": [hit["at"] for hit in seen], "authorizations": [hit["authorization"] for hit in seen]}

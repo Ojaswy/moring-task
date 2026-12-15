@@ -22,6 +22,7 @@ class Settings:
     database_url: str
     audit_key: bytes
     admin_token: str
+    credential_key: bytes     # encrypts tool credentials (credentials.py)
     tool_timeout_ms: int      # per-attempt deadline unless the tool sets its own
     max_attempts: int         # HTTP requests per call, first try included
     backoff_base_ms: int      # wait before retry n is base * 2**(n-1)
@@ -39,6 +40,7 @@ def load() -> Settings:
         database_url=_required("DATABASE_URL"),
         audit_key=_required("AUDIT_KEY").encode(),
         admin_token=_required("ADMIN_TOKEN"),
+        credential_key=_required("CREDENTIAL_KEY").encode(),
         tool_timeout_ms=_positive_int("TOOL_TIMEOUT_MS", 5000),
         max_attempts=_positive_int("MAX_ATTEMPTS", 3),
         backoff_base_ms=_positive_int("BACKOFF_BASE_MS", 100),

@@ -18,7 +18,7 @@ from typing import Any
 import asyncpg
 import httpx
 
-from gateway import audit, filters
+from gateway import audit, credentials, filters
 from gateway.config import Settings
 from gateway.registry import Tool, storable, tool_from_row
 
@@ -179,8 +179,18 @@ async def _send(ctx: Ctx, tool: Tool, call_id: uuid.UUID, tool_input: dict, atte
 
 
 async def _post(ctx: Ctx, tool: Tool, call_id: uuid.UUID, tool_input: dict, attempt: int) -> Outcome:
-    """One HTTP request. The reply is read with a byte cap, so a huge answer can't fill memory."""
+    """One HTTP request. The reply is read with a byte cap, so a huge answer can't fill memory.
+    The tool's credential (feature 11) is read fresh for each attempt and scrubbed from its result,
+    because a tool can echo it back. Headers are never logged."""
     headers = {"Idempotency-Key": str(call_id), "X-Attempt": str(attempt)}
+    try:
+        credential = await credentials.load(ctx.pool, ctx.settings.credential_key, tool.name)
+    except credentials.InvalidToken:      # fail closed: never call the tool without its credential
+        log.error("tool credential can't be decrypted", extra={"fields": {"tool": tool.name}})
+        return Outcome(ok=False, error="credential_unreadable",
+                       detail="The gateway can't decrypt this tool's credential; an admin must set it again.")
+    if credential:
+        headers["Authorization"] = f"Bearer {credential}"
     async with ctx.http.stream("POST", tool.url, json=tool_input, headers=headers) as response:
         body = bytearray()
         async for chunk in response.aiter_bytes():
@@ -188,7 +198,10 @@ async def _post(ctx: Ctx, tool: Tool, call_id: uuid.UUID, tool_input: dict, atte
             if len(body) > ctx.settings.max_output_bytes:
                 return Outcome(ok=False, error="bad_tool_output",
                                detail=f"Tool output is over {ctx.settings.max_output_bytes} bytes.")
-        return _judge(response.status_code, bytes(body))
+        outcome = _judge(response.status_code, bytes(body))
+    if credential and outcome.ok:
+        return Outcome(ok=True, result=credentials.scrub(outcome.result, credential))
+    return outcome
 
 
 def _judge(status: int, body: bytes) -> Outcome:

@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ADMIN = {"X-Admin-Token": os.environ.get("ADMIN_TOKEN", "dev-only-admin-token")}
 TEST_SETTINGS = {
     "ADMIN_TOKEN": ADMIN["X-Admin-Token"], "AUDIT_KEY": os.environ.get("AUDIT_KEY", "dev-only-audit-key"),
+    "CREDENTIAL_KEY": os.environ.get("CREDENTIAL_KEY", "dev-only-credential-key"),
     "TOOL_TIMEOUT_MS": "2000", "LEASE_MARGIN_MS": "1000", "LOOP_INTERVAL_MS": "200",
     "BACKOFF_BASE_MS": "100", "MAX_ATTEMPTS": "3", "RATE_LIMIT_PER_MIN": "10",
 }
