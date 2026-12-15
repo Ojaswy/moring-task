@@ -7,6 +7,8 @@ CREATE TABLE IF NOT EXISTS tools (
     timeout_ms   int CHECK (timeout_ms > 0),         -- NULL: use TOOL_TIMEOUT_MS
     filters      jsonb                               -- NULL: the default filters (filters.DEFAULTS)
 );
+-- A Fernet token (credentials.py); NULL: the tool gets no Authorization header. ALTER, so existing databases get it too.
+ALTER TABLE tools ADD COLUMN IF NOT EXISTS credential_enc bytea;
 
 CREATE TABLE IF NOT EXISTS permissions (
     agent_id text NOT NULL,
