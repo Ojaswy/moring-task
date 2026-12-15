@@ -48,3 +48,9 @@ The big choices, in plain words. The gateway's full design, with the reasoning b
 **Why:** Changing a tool's filters is a data change, and adding a filter is one function. A new tool is protected until someone deliberately turns protection off. The size limit protects the gateway itself, so no tool should be able to switch it off.
 **Alternatives:** Filters as middleware (harder to configure per tool), or every filter opt-in (an unconfigured tool would be unprotected).
 **Revisit if:** a tool legitimately needs bodies larger than `MAX_BODY_BYTES`.
+
+## D9: Four gateway processes, and features 7 and 9 cut
+**Decision:** The gateway runs as 4 uvicorn processes. Features 10, 11, 12 and 13 were built in parallel, each in its own git worktree, then merged and reviewed independently. Features 7 and 9 were cut.
+**Why:** One Python process tops out near 160 calls/s. Because all state is in Postgres, more processes stay correct, and the tests already run two gateways on one database. Under time pressure, four smaller features were worth more than feature 7 (the largest) and feature 9 (the riskiest).
+**Alternatives:** Optimize one process further, or build feature 7 instead of 10 and 12.
+**Revisit if:** there's time for feature 7. Its design is in DESIGN.md §5.

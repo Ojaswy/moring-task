@@ -36,7 +36,8 @@ services:
 
   gateway:
     build: ./submission
-    command: uvicorn gateway.main:app --host 0.0.0.0 --port 8000 --no-access-log
+    # 4 processes: one Python process tops out near 160 calls/s; all state is in Postgres, so they share it safely
+    command: uvicorn gateway.main:app --host 0.0.0.0 --port 8000 --no-access-log --workers 4
     environment:
       <<: *gateway-env
       SEED_FILE: seed.json

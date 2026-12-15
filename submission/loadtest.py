@@ -4,16 +4,21 @@ Starts its own stubs and gateway on a fresh database (as tests/conftest.py does)
 rate for a fixed time, then reports errors, latency, the time the gateway adds and the gateway's memory.
 Exits 1 if a target is missed: p95 added time under 50 ms, no errors, at least 97.5% of the rate.
 
-    python loadtest.py --rate 200 --duration 300
+    python loadtest.py --rate 200 --duration 300 --workers 4 --clients 4
+
+The sending is split across --clients processes: one Python process with httpx tops out near 200 calls/s,
+and then its own queue shows up as "client latency" that has nothing to do with the gateway.
 """
 import argparse
 import asyncio
 import itertools
 import json
 import statistics
+import threading
 import time
 import uuid
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -24,7 +29,7 @@ import psutil
 from tests.conftest import ADMIN, SEED_TOOLS, SERVER_URL, TEST_SETTINGS, Server, _admin
 
 AGENT_EVERY_S = 10          # each agent calls once every 10 s (6 a minute, under the limit of 10): 2,000 at 200/s
-CONNECTIONS = 100           # calls in flight at most; at 200/s that is room for 500 ms replies before calls queue here
+CONNECTIONS = 100           # calls in flight at most, per sending process
 TIMEOUT_S = 30              # longer than the gateway's slowest call (3 attempts of 5 s, plus margins)
 ADDED_P95_TARGET_MS = 50
 MIN_RATE_SHARE = 0.975
@@ -55,15 +60,15 @@ async def setup(client: httpx.AsyncClient, stubs_url: str, agent_count: int) -> 
     return agents
 
 
-async def call(client: httpx.AsyncClient, n: int, agent: str, due: float, run: Run) -> None:
+async def call(client: httpx.AsyncClient, request_id: str, agent: str, due: float, run: Run) -> None:
     """One call. Latency counts from when the call was due, so time spent queued in this client counts too."""
     if time.perf_counter() - due > TIMEOUT_S:   # queued here past the timeout: an error, and it keeps runs bounded
         run.statuses["never sent"] += 1
         return
     run.sent, run.last_sent = run.sent + 1, time.perf_counter()
-    headers = {"X-Agent-Id": agent, "Idempotency-Key": uuid.uuid4().hex, "X-Request-Id": f"load-{n}"}
+    headers = {"X-Agent-Id": agent, "Idempotency-Key": uuid.uuid4().hex, "X-Request-Id": request_id}
     try:
-        reply = await client.post("/tools/echo/calls", json={"input": {"text": f"load test call {n}"}},
+        reply = await client.post("/tools/echo/calls", json={"input": {"text": f"load test call {request_id}"}},
                                   headers=headers)
         run.statuses[reply.status_code] += 1
     except httpx.HTTPError as error:
@@ -76,7 +81,8 @@ async def worker(client: httpx.AsyncClient, queue: asyncio.Queue, run: Run) -> N
         await call(client, *item, run)
 
 
-async def send_at_rate(client: httpx.AsyncClient, agents: list[str], rate: float, duration: float, run: Run) -> None:
+async def send_at_rate(client: httpx.AsyncClient, agents: list[str], rate: float, duration: float, run: Run,
+                       prefix: str) -> None:
     """Open loop, as wrk2 does it: call n is due at start + n/rate whatever earlier calls are doing, and its
     latency counts from then, so a slow gateway can't hide its queue (coordinated omission). Fixed workers,
     not a task per call: httpx's pool rescans every waiting request on each event and stalled the client."""
@@ -86,7 +92,7 @@ async def send_at_rate(client: httpx.AsyncClient, agents: list[str], rate: float
     for n in range(int(rate * duration)):
         due = start + n / rate
         await asyncio.sleep(max(0.0, due - time.perf_counter()))
-        queue.put_nowait((n, agents[n % len(agents)], due))
+        queue.put_nowait((f"{prefix}{n}", agents[n % len(agents)], due))
     for _ in workers:
         queue.put_nowait(None)
     await asyncio.gather(*workers)
@@ -99,21 +105,46 @@ def rss_mb(pid: int) -> float:
     return sum(process.memory_info().rss for process in [root, *root.children(recursive=True)]) / 2**20
 
 
-async def sample_rss(pid: int, run: Run) -> None:
+def sample_rss(pid: int, run: Run, stop: threading.Event) -> None:
     while True:
         run.rss_mb.append(rss_mb(pid))
-        await asyncio.sleep(RSS_EVERY_S)
+        if stop.wait(RSS_EVERY_S):
+            return
 
 
-async def load(gateway: Server, stubs_url: str, rate: float, duration: float) -> Run:
-    run = Run()
-    limits = httpx.Limits(max_connections=CONNECTIONS, max_keepalive_connections=CONNECTIONS)
-    async with httpx.AsyncClient(base_url=gateway.url, timeout=TIMEOUT_S, limits=limits) as client:
-        agents = await setup(client, stubs_url, max(1, round(rate * AGENT_EVERY_S)))
-        sampler = asyncio.create_task(sample_rss(gateway.proc.pid, run))
-        await send_at_rate(client, agents, rate, duration, run)
-        sampler.cancel()
+def send_share(base_url: str, agents: list[str], rate: float, duration: float, prefix: str) -> Run:
+    """One sending process: its share of the rate and of the agents, with its own client and event loop."""
+    async def send() -> Run:
+        run = Run()
+        limits = httpx.Limits(max_connections=CONNECTIONS, max_keepalive_connections=CONNECTIONS)
+        async with httpx.AsyncClient(base_url=base_url, timeout=TIMEOUT_S, limits=limits) as client:
+            await send_at_rate(client, agents, rate, duration, run, prefix)
+        return run
+    return asyncio.run(send())
+
+
+async def register(gateway_url: str, stubs_url: str, agent_count: int) -> list[str]:
+    async with httpx.AsyncClient(base_url=gateway_url, timeout=TIMEOUT_S) as client:
+        return await setup(client, stubs_url, agent_count)
+
+
+def load(gateway: Server, stubs_url: str, rate: float, duration: float, clients: int) -> Run:
+    agents = asyncio.run(register(gateway.url, stubs_url, max(clients, round(rate * AGENT_EVERY_S))))
+    run, stop = Run(), threading.Event()
+    sampler = threading.Thread(target=sample_rss, args=(gateway.proc.pid, run, stop))
+    sampler.start()
+    with ProcessPoolExecutor(clients) as senders:
+        parts = list(senders.map(send_share, [gateway.url] * clients, [agents[k::clients] for k in range(clients)],
+                                 [rate / clients] * clients, [duration] * clients,
+                                 [f"load-{k}-" for k in range(clients)]))
+    stop.set()
+    sampler.join()
     run.rss_mb.append(rss_mb(gateway.proc.pid))
+    for part in parts:
+        run.statuses.update(part.statuses)
+        run.latency_ms += part.latency_ms
+        run.sent += part.sent
+        run.rate += part.rate
     return run
 
 
@@ -162,17 +193,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rate", type=float, default=200, help="calls per second (default 200)")
     parser.add_argument("--duration", type=float, default=300, help="seconds of sending (default 300)")
+    parser.add_argument("--workers", type=int, default=1, help="gateway processes, as in uvicorn --workers")
+    parser.add_argument("--clients", type=int, default=4, help="sending processes (default 4)")
     args = parser.parse_args()
-    if args.rate <= 0 or args.duration <= 0:
-        parser.error("--rate and --duration must be positive")
+    if min(args.rate, args.duration, args.workers, args.clients) <= 0:
+        parser.error("--rate, --duration, --workers and --clients must be positive")
 
     name = f"gateway_load_{uuid.uuid4().hex[:8]}"
     asyncio.run(_admin(f'CREATE DATABASE "{name}"'))
     env = {"DATABASE_URL": urlsplit(SERVER_URL)._replace(path=f"/{name}").geturl(),  # the rest: gateway defaults
-           "ADMIN_TOKEN": TEST_SETTINGS["ADMIN_TOKEN"], "AUDIT_KEY": TEST_SETTINGS["AUDIT_KEY"]}
-    stubs, gateway = Server("stubs.app:app"), Server("gateway.main:app", env)
+           **{name: TEST_SETTINGS[name] for name in ("ADMIN_TOKEN", "AUDIT_KEY", "CREDENTIAL_KEY")}}
+    stubs = Server("stubs.app:app")
+    gateway = Server("gateway.main:app", env, args=("--workers", str(args.workers)) if args.workers > 1 else ())
     try:
-        run = asyncio.run(load(gateway.ready(), stubs.ready().url, args.rate, args.duration))
+        run = load(gateway.ready(), stubs.ready().url, args.rate, args.duration, args.clients)
     finally:
         stubs.kill()
         gateway.kill()

@@ -40,6 +40,7 @@ class JsonLogs(logging.Formatter):
 handler = logging.StreamHandler()
 handler.setFormatter(JsonLogs())
 logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+logging.getLogger("httpx").setLevel(logging.WARNING)  # its line per request costs CPU; ours carries tool_ms
 log = logging.getLogger("gateway")
 
 
@@ -82,18 +83,36 @@ async def seed(pool, path: Path) -> None:
         await registry.set_permissions(pool, agent_id, tools)
 
 
-@app.middleware("http")
-async def trace(request: Request, call_next):
-    request_id.set(request.headers.get("x-request-id") or uuid.uuid4().hex)
-    started, status = time.perf_counter(), 500
-    try:
-        response = await call_next(request)
-        status = response.status_code
-        response.headers["X-Request-Id"] = request_id.get()
-        return response
-    finally:
-        log.info("request", extra={"fields": {"method": request.method, "path": request.url.path, "status": status,
-                                              "ms": round((time.perf_counter() - started) * 1000, 1)}})
+class Trace:
+    """Gives each request an ID (its X-Request-Id, or a new one), returns it in the reply, and logs one line
+    per request. Plain ASGI on purpose: Starlette's @app.middleware adds a task per request, which cost
+    noticeable CPU under load."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        rid = dict(scope["headers"]).get(b"x-request-id", b"")[:64].decode("latin-1") or uuid.uuid4().hex
+        request_id.set(rid)
+        started, status = time.perf_counter(), 500
+
+        async def send_with_id(message: dict) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                message["headers"] = [*message.get("headers", []), (b"x-request-id", rid.encode("latin-1"))]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_id)
+        finally:
+            log.info("request", extra={"fields": {"method": scope["method"], "path": scope["path"], "status": status,
+                                                  "ms": round((time.perf_counter() - started) * 1000, 1)}})
+
+
+app.add_middleware(Trace)
 
 
 def send(reply: calls.Reply) -> Response:
@@ -266,9 +285,11 @@ async def call_tool(tool_name: str, request: Request, x_agent_id: str = Header()
     admitted = await calls.admit(ctx, x_agent_id, tool, idempotency_key, tool_input, actions)
     if isinstance(admitted, calls.Reply):
         return send(admitted)
+    reply = None
     if admitted.new and tool.risk != "destructive":    # a destructive call waits for a person to approve it
-        await calls.run(ctx, admitted.call_id, tool, tool_input, attempt=1)
-    return send(await calls.wait_for_reply(ctx, admitted.call_id, calls.max_call_seconds(ctx.settings, tool)))
+        reply = await calls.run(ctx, admitted.call_id, tool, tool_input, attempt=1)
+    # No reply: a replay, a call waiting for approval, or one another worker took over. Read the stored one.
+    return send(reply or await calls.wait_for_reply(ctx, admitted.call_id, calls.max_call_seconds(ctx.settings, tool)))
 
 
 @app.get("/calls/{call_id}")

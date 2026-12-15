@@ -121,8 +121,13 @@
   - Likely bottleneck: the `audit_head` lock.
 
 ## 9. Not building
-- **Left out:** real authentication (agents identify themselves by header, as the brief allows), Redis, an ORM or migrations, re-running a call after a crash, masking names, an audit checkpoint outside the database, and running several gateway processes.
-- **Build order after features 1–6:** 8 → 7 → 12 → 11 → 10 → 13 → 9. That's most points per minute first; 9 is cut first if time runs short.
+- **Left out:**
+  - Feature 7 (concurrency cap and breaker): the largest of the remaining features, so it lost to the four faster ones.
+  - Feature 9 (background calls and webhooks).
+  - Real authentication: agents and approvers identify themselves by header, as the brief allows.
+  - Redis, an ORM, and migrations: the schema assumes a fresh database (`docker compose down -v` after a schema change).
+  - Re-running a call after a crash, masking names, and an audit checkpoint outside the database.
+- **Build order after features 1–6:** 8, then 10, 11, 12 and 13 in parallel, each in its own git worktree. Each was merged, reviewed independently and fixed.
 
 ## Changes during the day
 - **Chat, checks 16–17:** the interviewers will use our webhook receiver. → It ships in Compose, allowed by `WEBHOOK_ALLOWLIST`.
@@ -131,6 +136,24 @@
   - An in-flight duplicate waits and returns the original response.
   - The load test keeps the rate limit on: 2,000 agents at about 6 calls a minute each.
   - Verify covers edits, deleted middle records and deleted newest records. A full database rollback needs an outside checkpoint.
+- **Features 10–13, as built:**
+  - **Approvals (10):**
+    - `POST /calls/{id}/approve|reject` needs the admin token and `X-Approver-Id`, and is refused for the calling agent.
+    - Destructive calls are never retried, so one approval allows at most one request.
+    - `GET /calls/{id}` is for the calling agent only.
+    - A replay after the decision returns the final reply, not the original 202.
+  - **Credentials (11):**
+    - Fernet encryption, loaded with the tool when a call starts, so a call keeps its credential through its retries.
+    - Credentials must be 16 or more token characters, so the scrub can't be dodged by escaping.
+    - A new URL drops the credential, and setting one is audited (without the value).
+  - **Audit at scale (12):**
+    - The checkpoint lives in its own table, `audit_checkpoint`, and the fast mode is `?mode=fast`.
+    - A full verify reports a head rolled back behind the checkpoint.
+    - Verify runs one at a time, in batches of 500.
+  - **Performance (13):**
+    - The gateway runs 4 processes (`--workers 4`): one Python process tops out near 160 calls/s.
+    - Per-call CPU is lower, and connections open at startup.
+    - `loadtest.py` spreads the sending across processes, so the generator isn't the bottleneck.
 - **Feature 8, as built:**
   - The size limit is global and always on, not per tool.
   - A size block is audited when the agent may use the tool, and logged otherwise.
@@ -163,4 +186,8 @@
 | 5 | Crash safety | 10 | `test_crash.py`: check 5 (real kill mid-call → interrupted, 1 attempt); a kill during backoff resumes and runs once |
 | 6 | Audit chain | 10 | `test_audit.py`: checks 6, 7, 20; two gateways writing at once never fork; a wiped log is reported |
 | 8 | Safety filters | 12 | `test_filters.py`: check 12 (31 internal-address forms and tricks blocked; the tool is never called); check 13 (masked in the reply, absent from the audit log); check 14 (hostile output flagged or blocked, and audited); check 15 (413 in under 2 s, gateway healthy, UTF-16 refused); fail closed, including bad verdicts; linear-time scanning; per-tool config |
-| | **Total so far** | **62** | 94 tests, real Postgres, real process kills |
+| 10 | Human approval | 5 | `test_approval.py`: check 18 (self-approval refused and audited; an expired call ends rejected and audited); approved runs once; racing approvers; never retried |
+| 11 | Credentials | 5 | `test_credentials.py`: check 19 (never in a reply, log line, audit row or the calls table); rotation keeps calls in flight, and their retries, on the old value |
+| 12 | Audit at scale | 5 | `test_audit_scale.py`: check 21 (paging while writing: nothing skipped or repeated); filters; fast verify; a rolled-back head is caught. Check 20 is in `test_audit.py`. |
+| 13 | Performance | (0) | Measured, not yet proven over 5 minutes: see the README |
+| | **Total proven** | **77** | 136 tests, real Postgres, real process kills |

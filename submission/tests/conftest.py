@@ -73,13 +73,13 @@ def free_port() -> int:
 class Server:
     """One uvicorn process. kill() is a hard kill (SIGKILL / TerminateProcess): a crash, not a shutdown."""
 
-    def __init__(self, app: str, env: dict[str, str] | None = None):
+    def __init__(self, app: str, env: dict[str, str] | None = None, args: tuple[str, ...] = ()):
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.log_path = Path(tempfile.gettempdir()) / f"{app.split('.')[0]}-{self.port}.log"
         self._log = self.log_path.open("w")
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", app, "--port", str(self.port), "--no-access-log"],
+            [sys.executable, "-m", "uvicorn", app, "--port", str(self.port), "--no-access-log", *args],
             cwd=ROOT, env={**os.environ, **(env or {})}, stdout=self._log, stderr=subprocess.STDOUT,
         )
 

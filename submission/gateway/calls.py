@@ -154,8 +154,8 @@ async def _insert_pending_approval(conn: asyncpg.Connection, call_id: uuid.UUID,
 
 # --- Running attempts ---------------------------------------------------------------------------
 
-async def run(ctx: Ctx, call_id: uuid.UUID, tool: Tool, tool_input: dict, attempt: int) -> None:
-    """Run attempts until the call finishes or another worker takes it over.
+async def run(ctx: Ctx, call_id: uuid.UUID, tool: Tool, tool_input: dict, attempt: int) -> Reply | None:
+    """Run attempts until the call finishes (its final reply) or another worker takes it over (None).
     The caller must hold the claim for `attempt` (state = running, attempts = attempt)."""
     while True:
         outcome = await _send(ctx, tool, call_id, tool_input, attempt)
@@ -163,15 +163,14 @@ async def run(ctx: Ctx, call_id: uuid.UUID, tool: Tool, tool_input: dict, attemp
             outcome = await _filter_output(tool, outcome)
         # A destructive call is never retried: one approval allows at most one request to the tool.
         if outcome.ok or not outcome.retry or attempt >= ctx.settings.max_attempts or tool.risk == "destructive":
-            await finish(ctx, call_id, attempt, outcome)
-            return
+            return await finish(ctx, call_id, attempt, outcome)
         delay = ctx.settings.backoff_base_ms * 2 ** (attempt - 1) / 1000
         if not await _release(ctx, call_id, attempt, delay):
-            return                              # already finished elsewhere (the crash sweeper)
+            return None                         # already finished elsewhere (the crash sweeper)
         await asyncio.sleep(delay)
         attempt = await claim(ctx, call_id, tool)
         if attempt is None:
-            return                              # the recovery loop claimed it and carries on
+            return None                         # the recovery loop claimed it and carries on
 
 
 async def _send(ctx: Ctx, tool: Tool, call_id: uuid.UUID, tool_input: dict, attempt: int) -> Outcome:
@@ -263,8 +262,9 @@ async def claim(ctx: Ctx, call_id: uuid.UUID, tool: Tool) -> int | None:
     )
 
 
-async def finish(ctx: Ctx, call_id: uuid.UUID, attempt: int, outcome: Outcome) -> bool:
-    """Store the final reply and its audit record in one transaction. False if someone else finished first."""
+async def finish(ctx: Ctx, call_id: uuid.UUID, attempt: int, outcome: Outcome) -> Reply | None:
+    """Store the final reply and its audit record in one transaction, and return that reply.
+    None if someone else finished this attempt first."""
     async with ctx.pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(  # the fence: only the holder of this attempt gets the row
             "SELECT agent_id, tool, input, filter_actions, created_at FROM calls"
@@ -272,13 +272,14 @@ async def finish(ctx: Ctx, call_id: uuid.UUID, attempt: int, outcome: Outcome) -
             call_id, attempt,
         )
         if row is None:
-            return False
+            return None
         actions = [*row["filter_actions"], *outcome.actions]
         state, status, payload = _render(call_id, attempt, outcome, actions)
+        reply = Reply(status, json.dumps(payload))    # stored as sent: replays match byte for byte
         finished_at = await conn.fetchval(
             "UPDATE calls SET state = $2, response_status = $3, response = $4, filter_actions = $5,"
             " lease_until = NULL, finished_at = clock_timestamp() WHERE id = $1 RETURNING finished_at",
-            call_id, state, status, json.dumps(payload), actions,
+            call_id, state, status, reply.body, actions,
         )
         # Personal data stays out of the audit log: the input is masked and the tool's result left out.
         outcome_only = {key: value for key, value in payload.items() if key != "result"}
@@ -288,7 +289,7 @@ async def finish(ctx: Ctx, call_id: uuid.UUID, attempt: int, outcome: Outcome) -
                                         "outcome": outcome_only, "created_at": row["created_at"],
                                         "finished_at": finished_at},
         )
-    return True
+    return reply
 
 
 def _render(call_id: uuid.UUID, attempts: int, outcome: Outcome, actions: list[dict]) -> tuple[str, int, dict]:

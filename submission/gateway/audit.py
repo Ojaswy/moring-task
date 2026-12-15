@@ -65,14 +65,12 @@ async def append(conn: asyncpg.Connection, key: bytes, *, event: str, agent_id: 
         "tool": tool, "call_id": call_id, "body": canonical(body), "prev_mac": head["mac"],
     }
     mac = record_mac(key, record)
-    await conn.execute(
-        "INSERT INTO audit (seq, ts_us, event, agent_id, tool, call_id, body, prev_mac, mac)"
-        " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    await conn.execute(  # one statement for both writes: every round trip here is time the lock is held
+        "WITH added AS (INSERT INTO audit (seq, ts_us, event, agent_id, tool, call_id, body, prev_mac, mac)"
+        " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9))"
+        " UPDATE audit_head SET seq = $1, mac = $9, sig = $10 WHERE id = 1",
         record["seq"], record["ts_us"], event, agent_id, tool, call_id, record["body"], record["prev_mac"], mac,
-    )
-    await conn.execute(
-        "UPDATE audit_head SET seq = $1, mac = $2, sig = $3 WHERE id = 1",
-        record["seq"], mac, head_sig(key, record["seq"], mac),
+        head_sig(key, record["seq"], mac),
     )
     return record["seq"]
 
