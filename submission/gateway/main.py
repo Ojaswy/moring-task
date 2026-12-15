@@ -14,10 +14,10 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from gateway import audit, calls, config, credentials, db, filters, registry
 
@@ -291,7 +291,26 @@ async def decide(call_id: uuid.UUID, decision: Literal["approve", "reject"], req
     return send(await calls.decide(request.app.state.ctx, call_id, x_approver_id, decision))
 
 
+AUDIT_PARAMS = {"agent", "tool", "since", "until", "after", "limit"}
+
+
+@app.get("/audit")
+async def read_audit(request: Request, agent: str | None = Query(default=None, pattern=f"^{AGENT_ID.pattern}$"),
+                     tool: str | None = Query(default=None, pattern=f"^{TOOL_NAME.pattern}$"),
+                     since: AwareDatetime | None = None, until: AwareDatetime | None = None,
+                     after: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=1000)):
+    """Admins only: the log holds every agent's activity."""
+    if not is_admin(request):
+        return error(401, "admin_only", "Send a valid X-Admin-Token header.")
+    if unknown := sorted(set(request.query_params) - AUDIT_PARAMS):  # a misspelt filter must not return everything
+        return error(400, "bad_request", f"Unknown query parameter {unknown[0]!r}.")
+    if since and until and since >= until:
+        return error(400, "bad_request", "until must be later than since.")
+    return await audit.page(request.app.state.ctx.pool, after=after, limit=limit, agent=agent, tool=tool,
+                            since=since, until=until)
+
+
 @app.get("/audit/verify")
-async def verify_audit(request: Request):
+async def verify_audit(request: Request, mode: Literal["full", "fast"] = "full"):
     ctx: calls.Ctx = request.app.state.ctx
-    return await audit.verify(ctx.pool, ctx.settings.audit_key)
+    return await audit.verify(ctx.pool, ctx.settings.audit_key, fast=mode == "fast")

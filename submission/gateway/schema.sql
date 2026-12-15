@@ -53,9 +53,22 @@ CREATE TABLE IF NOT EXISTS audit (
     prev_mac text NOT NULL UNIQUE,                    -- two records can never claim the same predecessor
     mac      text NOT NULL
 );
+-- For GET /audit filters; seq in the key lets an agent's or tool's next page start right at the cursor.
+CREATE INDEX IF NOT EXISTS audit_by_agent ON audit (agent_id, seq);
+CREATE INDEX IF NOT EXISTS audit_by_tool ON audit (tool, seq);
+CREATE INDEX IF NOT EXISTS audit_by_time ON audit (ts_us);
 
 -- The chain's signed tip. Catches deletion of the newest records.
 CREATE TABLE IF NOT EXISTS audit_head (
+    id  int PRIMARY KEY CHECK (id = 1),
+    seq bigint NOT NULL,
+    mac text NOT NULL,
+    sig text NOT NULL
+);
+
+-- The last record a full verify passed. Fast verify starts here. Its own table, so writing it never
+-- waits on the audit_head lock that every append takes.
+CREATE TABLE IF NOT EXISTS audit_checkpoint (
     id  int PRIMARY KEY CHECK (id = 1),
     seq bigint NOT NULL,
     mac text NOT NULL,
