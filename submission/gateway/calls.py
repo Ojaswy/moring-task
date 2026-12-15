@@ -22,7 +22,7 @@ import httpx
 
 from gateway import audit, credentials, filters
 from gateway.config import Settings
-from gateway.registry import Tool, storable, tool_from_row
+from gateway.registry import TOOL_COLUMNS, Tool, storable, tool_from_row
 
 log = logging.getLogger("gateway.calls")
 RATE_WINDOW_S = 60
@@ -195,11 +195,12 @@ async def _send(ctx: Ctx, tool: Tool, call_id: uuid.UUID, tool_input: dict, atte
 
 async def _post(ctx: Ctx, tool: Tool, call_id: uuid.UUID, tool_input: dict, attempt: int) -> Outcome:
     """One HTTP request. The reply is read with a byte cap, so a huge answer can't fill memory.
-    The tool's credential (feature 11) is read fresh for each attempt and scrubbed from its result,
-    because a tool can echo it back. Headers are never logged."""
+    The tool's credential (feature 11) came with the tool when the call started, so every attempt of a
+    call uses the same one; it's scrubbed from the result, because a tool can echo it back.
+    Headers are never logged."""
     headers = {"Idempotency-Key": str(call_id), "X-Attempt": str(attempt)}
     try:
-        credential = await credentials.load(ctx.pool, ctx.settings.credential_key, tool.name)
+        credential = credentials.decrypt(ctx.settings.credential_key, tool.credential_enc) if tool.credential_enc else None
     except credentials.InvalidToken:      # fail closed: never call the tool without its credential
         log.error("tool credential can't be decrypted", extra={"fields": {"tool": tool.name}})
         return Outcome(ok=False, error="credential_unreadable",
@@ -406,7 +407,7 @@ async def recover(ctx: Ctx, tasks: asyncio.TaskGroup) -> None:
     ):
         await expire(ctx, row["id"])
     for row in await ctx.pool.fetch(
-        "SELECT c.id, c.input, t.name, t.url, t.input_schema, t.timeout_ms, t.filters, t.risk FROM calls c"
+        f"SELECT c.id, c.input, {TOOL_COLUMNS} FROM calls c"
         " JOIN tools t ON t.name = c.tool WHERE c.state = 'pending' AND c.next_attempt_at <= clock_timestamp()"
     ):
         tool = tool_from_row(row, ctx.settings.tool_timeout_ms)

@@ -3,6 +3,7 @@
 
 # Local tooling
 .venv/
+.claude/worktrees/
 .pgdata/
 __pycache__/
 .pytest_cache/

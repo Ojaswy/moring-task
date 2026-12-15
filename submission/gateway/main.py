@@ -46,6 +46,9 @@ log = logging.getLogger("gateway")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = config.load()
+    if any(secret.startswith(b"dev-only") for secret in (settings.audit_key, settings.credential_key,
+                                                          settings.admin_token.encode())):
+        log.warning("running with the dev-only secrets from docker-compose.yml; set real ones before production")
     pool = await db.connect(settings.database_url)
     async with pool.acquire() as conn:
         await audit.ensure_head(conn, settings.audit_key)
@@ -173,11 +176,13 @@ async def set_credential(tool_name: str, body: CredentialIn, request: Request):
     if not is_admin(request):
         return error(401, "admin_only", "Send a valid X-Admin-Token header.")
     if not credentials.VALID.fullmatch(body.credential):
-        return error(400, "bad_credential", "A credential is 1-4096 visible ASCII characters, without spaces.")
+        return error(400, "bad_credential", "A credential is 16-4096 characters: letters, digits and . _ ~ + / = -")
     ctx: calls.Ctx = request.app.state.ctx
     token = credentials.encrypt(ctx.settings.credential_key, body.credential)
     if not await credentials.save(ctx.pool, tool_name, token):
         return error(404, "unknown_tool", f"No tool named {tool_name!r}.")
+    await audit.write(ctx.pool, ctx.settings.audit_key, event="credential_set", agent_id="admin", tool=tool_name,
+                      call_id=None, body={"tool": tool_name})   # that it changed, never the value
     return {"name": tool_name}
 
 

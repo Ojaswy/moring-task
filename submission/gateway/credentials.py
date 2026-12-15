@@ -9,7 +9,9 @@ import asyncpg
 from cryptography.fernet import Fernet, InvalidToken
 
 SHOWN_AS = "[credential]"
-VALID = re.compile(r"[!-~]{1,4096}")    # visible ASCII, no spaces: it is sent in an HTTP header
+# Token characters only, so JSON or URL escaping can't change how an echoed credential is written (the scrub
+# matches exact text), and at least 16, so the scrub can't mangle ordinary output or confirm a short guess.
+VALID = re.compile(r"[A-Za-z0-9._~+/=-]{16,4096}")
 
 
 def _fernet(key: bytes) -> Fernet:
@@ -39,12 +41,6 @@ def scrub(value: Any, credential: str) -> Any:
 
 
 async def save(pool: asyncpg.Pool, tool: str, token: bytes) -> bool:
-    """Replace the tool's credential in one UPDATE. False if there is no such tool."""
+    """Replace the tool's credential in one UPDATE: calls already running keep the one they loaded,
+    new calls get this one. False if there is no such tool."""
     return await pool.execute("UPDATE tools SET credential_enc = $2 WHERE name = $1", tool, token) == "UPDATE 1"
-
-
-async def load(pool: asyncpg.Pool, key: bytes, tool: str) -> str | None:
-    """The tool's credential, or None if it has none. Read for every attempt, so a replaced credential
-    applies to the next request sent, and a request already sent keeps the one it carried."""
-    token = await pool.fetchval("SELECT credential_enc FROM tools WHERE name = $1", tool)
-    return None if token is None else decrypt(key, token)

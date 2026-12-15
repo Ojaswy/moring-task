@@ -6,8 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 import pytest
 
-from conftest import ADMIN, TEST_SETTINGS, Server, call, new_agent, sql, stub_stats, wait_for
+from conftest import ADMIN, TEST_SETTINGS, Server, call, new_agent, sql, start_gateway, stub_stats, wait_for
 from gateway import credentials
+
+OLD, NEW = "sk-old-0123456789abcdef", "sk-new-0123456789abcdef"
 
 
 def register(gateway: Server, stubs: Server, name: str, stub: str, timeout_ms: int | None = None) -> None:
@@ -57,7 +59,9 @@ def test_a_credential_never_appears_in_replies_logs_audit_or_calls(gateway, stub
     log = gateway.log_path.read_text()
     assert echoed.json()["call_id"] in log                     # the right log, and it has this call in it
     assert all(secret not in line for line in log.splitlines())
-    assert secret not in str([dict(row) for row in sql("SELECT * FROM audit")])
+    audit_rows = [dict(row) for row in sql("SELECT * FROM audit")]
+    assert secret not in str(audit_rows)
+    assert {"credential_set"} <= {row["event"] for row in audit_rows}      # the change is audited, not the value
     assert secret not in str([dict(row) for row in sql("SELECT * FROM calls")])
     stored = sql("SELECT credential_enc FROM tools WHERE name = 'cred_whoami'")[0]["credential_enc"]
     assert secret.encode() not in stored
@@ -66,36 +70,66 @@ def test_a_credential_never_appears_in_replies_logs_audit_or_calls(gateway, stub
 
 def test_replacing_a_credential_keeps_calls_in_flight_on_the_old_one(gateway, stubs):
     register(gateway, stubs, "cred_slow", "slow", timeout_ms=5000)
-    set_credential(gateway, "cred_slow", "sk-old").raise_for_status()
+    set_credential(gateway, "cred_slow", OLD).raise_for_status()
     agent = new_agent(gateway, "cred_slow")
 
     with ThreadPoolExecutor(1) as background:
         in_flight = background.submit(call, gateway.url, agent, "cred_slow", {"delay_ms": 1500})
         first_id = wait_for(lambda: sql("SELECT id FROM calls WHERE agent_id = $1", agent))[0]["id"]
         wait_for(lambda: stub_stats(stubs, "slow", str(first_id))["attempts"] == 1)   # the tool has the request
-        set_credential(gateway, "cred_slow", "sk-new").raise_for_status()
-        assert sql("SELECT state FROM calls WHERE id = $1", first_id)[0]["state"] == "running"
+        set_credential(gateway, "cred_slow", NEW).raise_for_status()
         later = call(gateway.url, agent, "cred_slow", {"delay_ms": 0})
         first = in_flight.result()
 
     assert first.status_code == later.status_code == 200
-    assert stub_stats(stubs, "slow", str(first_id))["authorizations"] == ["Bearer sk-old"]
-    assert stub_stats(stubs, "slow", later.json()["call_id"])["authorizations"] == ["Bearer sk-new"]
+    assert stub_stats(stubs, "slow", str(first_id))["authorizations"] == [f"Bearer {OLD}"]
+    assert stub_stats(stubs, "slow", later.json()["call_id"])["authorizations"] == [f"Bearer {NEW}"]
+
+
+def test_a_retry_after_a_replacement_still_uses_the_credential_its_call_started_with(gateway, stubs):
+    """The case that separates per-call from per-attempt: rotate while the call waits to retry."""
+    register(gateway, stubs, "cred_flaky", "flaky")
+    set_credential(gateway, "cred_flaky", OLD).raise_for_status()
+    agent, slow_retries = new_agent(gateway, "cred_flaky"), start_gateway(BACKOFF_BASE_MS="2000")
+    try:
+        with ThreadPoolExecutor(1) as background:
+            retrying = background.submit(call, slow_retries.url, agent, "cred_flaky", {"fail_first": 1})
+            call_id = wait_for(lambda: sql("SELECT id FROM calls WHERE agent_id = $1", agent))[0]["id"]
+            wait_for(lambda: sql("SELECT state FROM calls WHERE id = $1", call_id)[0]["state"] == "pending")
+            set_credential(gateway, "cred_flaky", NEW).raise_for_status()          # during the backoff
+            first = retrying.result()
+    finally:
+        slow_retries.kill()
+
+    assert (first.status_code, first.json()["attempts"]) == (200, 2)
+    assert stub_stats(stubs, "flaky", str(call_id))["authorizations"] == [f"Bearer {OLD}"] * 2
+    later = call(gateway.url, agent, "cred_flaky", {"fail_first": 0})
+    assert stub_stats(stubs, "flaky", later.json()["call_id"])["authorizations"] == [f"Bearer {NEW}"]
+
+
+def test_moving_a_tool_to_a_new_url_drops_its_credential(gateway, stubs):
+    register(gateway, stubs, "cred_moved", "whoami")
+    set_credential(gateway, "cred_moved", OLD).raise_for_status()
+    register(gateway, stubs, "cred_moved", "whoami")                       # same URL: kept
+    assert sql("SELECT credential_enc FROM tools WHERE name = 'cred_moved'")[0]["credential_enc"] is not None
+    register(gateway, stubs, "cred_moved", "echo")                         # new URL: dropped
+    assert sql("SELECT credential_enc FROM tools WHERE name = 'cred_moved'")[0]["credential_enc"] is None
 
 
 def test_only_an_admin_can_set_a_credential_and_only_on_a_known_tool(gateway, stubs):
     register(gateway, stubs, "cred_guarded", "whoami")
     for headers in ({}, {"X-Admin-Token": "wrong"}):
-        response = set_credential(gateway, "cred_guarded", "sk-sneaky", headers)
+        response = set_credential(gateway, "cred_guarded", OLD, headers)
         assert (response.status_code, response.json()["error"]["code"]) == (401, "admin_only")
     assert sql("SELECT credential_enc FROM tools WHERE name = 'cred_guarded'")[0]["credential_enc"] is None
-    unknown = set_credential(gateway, "no_such_tool", "sk-x")
+    unknown = set_credential(gateway, "no_such_tool", OLD)
     assert (unknown.status_code, unknown.json()["error"]["code"]) == (404, "unknown_tool")
 
 
-def test_a_credential_that_cannot_travel_in_a_header_is_refused_without_being_repeated(gateway, stubs):
+def test_a_credential_that_is_too_short_or_could_be_escaped_is_refused_without_being_repeated(gateway, stubs):
     register(gateway, stubs, "cred_shape", "whoami")
-    for bad in ("", "sk with space", "sk-line\nbreak", "sk-é", "x" * 4097):
+    for bad in ("", "sk-too-short", "sk with space 0123456789", "sk-line\nbreak-0123456789", "sk-é-0123456789abc",
+                'sk-quote"0123456789abc', "sk-back\\slash-0123456789", "x" * 4097):
         response = set_credential(gateway, "cred_shape", bad)
         assert (response.status_code, response.json()["error"]["code"]) == (400, "bad_credential")
         if bad:
