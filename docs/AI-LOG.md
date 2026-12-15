@@ -9,23 +9,15 @@ We're not counting how often you used AI. We want to see that you checked its wo
 ## Entry 1
 
 **What I asked for**
-
-_One line._
+audit-verification design
 
 **What it got wrong**
-
-_The bug, gap or bad decision._
-
+one AI agent proposed that /audit/verify should check only records since the last checkpoint by default. Their check 6 edits an old row, so that design would have missed it and lost points.
 **How I caught it**
-
-_A test failed, I read the code, my load test broke it, a stub tool exposed it…_
-
+caught it as a conflict with check 6 while reading docs carefully
 **What I changed**
-
-_One or two lines._
-
+a full check is the default, and the fast incremental check is an opt-in.
 ---
 
 ## Decisions I made myself
-
-_The important choices you made rather than the AI, and why. Three to five bullets._
+identical in-flight duplicates wait and return the original response; the throughput test keeps the 10/min limit on, using 2,000 agents at ~6 calls/min each; audit verify covers edits, middle deletions and deleted newest rows, and whole-database rollback is documented as needing a checkpoint outside the DB
