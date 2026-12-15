@@ -32,6 +32,7 @@ class Settings:
     max_body_bytes: int       # request bodies larger than this are refused unread
     max_depth: int            # ... and so are bodies nested deeper than this
     max_output_bytes: int     # tool replies are cut off and refused past this
+    approval_ttl_s: int       # a destructive call nobody approves within this is rejected
     seed_file: str | None
 
 
@@ -50,5 +51,6 @@ def load() -> Settings:
         max_body_bytes=_positive_int("MAX_BODY_BYTES", 65536),
         max_depth=_positive_int("MAX_DEPTH", 32),
         max_output_bytes=_positive_int("MAX_OUTPUT_BYTES", 1048576),
+        approval_ttl_s=_positive_int("APPROVAL_TTL_S", 300),
         seed_file=os.environ.get("SEED_FILE") or None,
     )

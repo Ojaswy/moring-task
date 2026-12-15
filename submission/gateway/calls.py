@@ -1,7 +1,9 @@
 """A call's life: admit it, run its attempts, record the outcome, recover after a crash.
-Features 2 (rate limit), 3 (idempotency), 4 (retries) and 5 (crash safety); output filters (8) run here too.
+Features 2 (rate limit), 3 (idempotency), 4 (retries) and 5 (crash safety); output filters (8) run here too,
+and approvals (10).
 
 States: pending -> running -> succeeded | failed. `running` means a request may be at the tool.
+A call to a destructive tool starts as pending_approval -> pending (approved) | rejected (rejected or expired).
 `attempts` counts requests started: it goes up when an attempt is claimed, just before sending.
 Every state change is a fenced UPDATE (WHERE state = ... AND attempts = ...), so two workers
 can never both act on the same attempt, whichever gateway process they live in.
@@ -97,8 +99,8 @@ async def admit(ctx: Ctx, agent_id: str, tool: Tool, idem_key: str, tool_input: 
                                    f"per {RATE_WINDOW_S}s for this agent and tool.",
                                    headers={"Retry-After": str(retry_after)})
             call_id = uuid.uuid4()
-            if await _insert_running(conn, call_id, agent_id, tool, idem_key, digest, tool_input, input_actions,
-                                     ctx.settings):
+            insert = _insert_pending_approval if tool.risk == "destructive" else _insert_running
+            if await insert(conn, call_id, agent_id, tool, idem_key, digest, tool_input, input_actions, ctx.settings):
                 return Admitted(call_id, new=True)
             existing = await _find(conn, agent_id, idem_key)  # same key raced in through another tool
     if existing["request_hash"] != digest:
@@ -133,6 +135,19 @@ async def _insert_running(conn: asyncpg.Connection, call_id: uuid.UUID, agent_id
         " lease_until) VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', 1, clock_timestamp() + make_interval(secs => $8))"
         " ON CONFLICT (agent_id, idem_key) DO NOTHING RETURNING id",
         call_id, agent_id, tool.name, idem_key, digest, tool_input, input_actions, lease_seconds(settings, tool),
+    )
+    return inserted is not None
+
+
+async def _insert_pending_approval(conn: asyncpg.Connection, call_id: uuid.UUID, agent_id: str, tool: Tool,
+                                   idem_key: str, digest: str, tool_input: dict, input_actions: list[dict],
+                                   settings: Settings) -> bool:
+    """A destructive call waits for a person: no attempt yet, and a deadline for the decision."""
+    inserted = await conn.fetchval(
+        "INSERT INTO calls (id, agent_id, tool, idem_key, request_hash, input, filter_actions, state, attempts,"
+        " approval_expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending_approval', 0,"
+        " clock_timestamp() + make_interval(secs => $8)) ON CONFLICT (agent_id, idem_key) DO NOTHING RETURNING id",
+        call_id, agent_id, tool.name, idem_key, digest, tool_input, input_actions, settings.approval_ttl_s,
     )
     return inserted is not None
 
@@ -288,28 +303,110 @@ def _render(call_id: uuid.UUID, attempts: int, outcome: Outcome, actions: list[d
 
 
 async def wait_for_reply(ctx: Ctx, call_id: uuid.UUID, max_wait_s: float) -> Reply:
-    """The stored final reply; waits while the call is still in flight (an in-flight duplicate)."""
+    """The stored final reply; waits while the call is still in flight (an in-flight duplicate).
+    A call waiting for approval answers 202 at once: a person may take minutes to decide."""
     give_up = time.monotonic() + max_wait_s
     while True:
-        row = await ctx.pool.fetchrow("SELECT response_status, response FROM calls WHERE id = $1", call_id)
+        row = await ctx.pool.fetchrow("SELECT state, response_status, response FROM calls WHERE id = $1", call_id)
         if row["response"] is not None:
             return Reply(row["response_status"], row["response"])
-        if time.monotonic() >= give_up:
-            return Reply(202, json.dumps({"call_id": str(call_id)}))
+        if row["state"] == "pending_approval" or time.monotonic() >= give_up:
+            return Reply(202, json.dumps({"call_id": str(call_id), "state": row["state"]}))
         await asyncio.sleep(0.05)
+
+
+async def owned_by(pool: asyncpg.Pool, call_id: uuid.UUID, agent_id: str) -> bool:
+    return await pool.fetchval("SELECT EXISTS (SELECT 1 FROM calls WHERE id = $1 AND agent_id = $2)",
+                               call_id, agent_id)
+
+
+# --- Approval (feature 10): a person decides on each call to a destructive tool --------------------
+
+UNAPPROVED = {  # error code -> (audit event, message) for a call that ends without ever running
+    "approval_rejected": ("call_rejected", "A person rejected this call. The tool was not called."),
+    "approval_expired": ("call_expired", "Nobody approved this call in time. The tool was not called."),
+}
+
+
+async def decide(ctx: Ctx, call_id: uuid.UUID, approver_id: str, decision: str) -> Reply:
+    """Approve or reject a call that waits for approval. The row lock makes the first decision, or the
+    expiry sweep, the only one that counts. An approved call becomes `pending`: the recovery loop runs it."""
+    async with ctx.pool.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(
+            "SELECT agent_id, tool, state, approval_expires_at, approval_expires_at <= clock_timestamp() AS expired"
+            " FROM calls WHERE id = $1 FOR UPDATE",
+            call_id,
+        )
+        if row is None:
+            return error_reply(404, "call_not_found", "No call with this ID.")
+        if row["state"] != "pending_approval":
+            return error_reply(409, "not_pending_approval", f"This call is {row['state']}; it can't be decided now.")
+        if row["expired"]:
+            await _end_unapproved(conn, ctx.settings, call_id, row, "approval_expired",
+                                  {"approval_expires_at": row["approval_expires_at"]})
+            return error_reply(409, "approval_expired", UNAPPROVED["approval_expired"][1])
+        record = {"agent_id": row["agent_id"], "tool": row["tool"], "call_id": str(call_id),
+                  "body": {"approver_id": approver_id, "decision": decision}}
+        if approver_id == row["agent_id"]:  # the call stays pending, for someone else to decide
+            await audit.append(conn, ctx.settings.audit_key, event="approval_refused_self", **record)
+            return error_reply(403, "self_approval", "The agent that made a call can't decide on it.")
+        if decision == "reject":
+            await _end_unapproved(conn, ctx.settings, call_id, row, "approval_rejected", record["body"])
+            return Reply(200, json.dumps({"call_id": str(call_id), "state": "rejected"}))
+        await conn.execute(
+            "UPDATE calls SET state = 'pending', next_attempt_at = clock_timestamp() WHERE id = $1", call_id,
+        )
+        await audit.append(conn, ctx.settings.audit_key, event="call_approved", **record)
+        return Reply(200, json.dumps({"call_id": str(call_id), "state": "pending"}))
+
+
+async def expire(ctx: Ctx, call_id: uuid.UUID) -> bool:
+    """Reject a call nobody approved in time. False if a decision got to it first."""
+    async with ctx.pool.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(  # the fence, as in finish(): only a call still waiting and overdue
+            "SELECT agent_id, tool, approval_expires_at FROM calls WHERE id = $1 AND state = 'pending_approval'"
+            " AND approval_expires_at <= clock_timestamp() FOR UPDATE",
+            call_id,
+        )
+        if row is None:
+            return False
+        await _end_unapproved(conn, ctx.settings, call_id, row, "approval_expired",
+                              {"approval_expires_at": row["approval_expires_at"]})
+    return True
+
+
+async def _end_unapproved(conn: asyncpg.Connection, settings: Settings, call_id: uuid.UUID, row: asyncpg.Record,
+                          code: str, audit_body: dict) -> None:
+    """State `rejected`, the stored final reply (403) and the audit record, in the caller's transaction,
+    which holds the row lock."""
+    event, message = UNAPPROVED[code]
+    payload = {"call_id": str(call_id), "state": "rejected", "attempts": 0,
+               "error": {"code": code, "message": message}}
+    await conn.execute(
+        "UPDATE calls SET state = 'rejected', response_status = 403, response = $2, finished_at = clock_timestamp()"
+        " WHERE id = $1",
+        call_id, json.dumps(payload),
+    )
+    await audit.append(conn, settings.audit_key, event=event, agent_id=row["agent_id"], tool=row["tool"],
+                       call_id=str(call_id), body=audit_body)
 
 
 # --- Recovery: what a restarted (or any other) gateway does about unfinished calls --------------
 
 async def recover(ctx: Ctx, tasks: asyncio.TaskGroup) -> None:
     """One pass. `running` past its lease: the gateway died mid-attempt, so the tool may have acted;
-    mark it interrupted and never send it again. `pending` and due: no request is out; run it."""
+    mark it interrupted and never send it again. `pending_approval` past its deadline: reject it.
+    `pending` and due: no request is out; run it."""
     for row in await ctx.pool.fetch(
         "SELECT id, attempts FROM calls WHERE state = 'running' AND lease_until < clock_timestamp()"
     ):
         await finish(ctx, row["id"], row["attempts"], INTERRUPTED)
     for row in await ctx.pool.fetch(
-        "SELECT c.id, c.input, t.name, t.url, t.input_schema, t.timeout_ms, t.filters FROM calls c"
+        "SELECT id FROM calls WHERE state = 'pending_approval' AND approval_expires_at <= clock_timestamp()"
+    ):
+        await expire(ctx, row["id"])
+    for row in await ctx.pool.fetch(
+        "SELECT c.id, c.input, t.name, t.url, t.input_schema, t.timeout_ms, t.filters, t.risk FROM calls c"
         " JOIN tools t ON t.name = c.tool WHERE c.state = 'pending' AND c.next_attempt_at <= clock_timestamp()"
     ):
         tool = tool_from_row(row, ctx.settings.tool_timeout_ms)

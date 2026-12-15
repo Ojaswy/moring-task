@@ -11,6 +11,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 import httpx
 from fastapi import FastAPI, Header, Request
@@ -73,7 +74,7 @@ async def seed(pool, path: Path) -> None:
     data = json.loads(path.read_text().replace(SEED_STUBS, stubs_url))
     for tool in data["tools"]:
         await registry.upsert_tool(pool, tool["name"], tool["url"], tool["input_schema"], tool.get("timeout_ms"),
-                                   tool.get("filters"))
+                                   tool.get("filters"), tool.get("risk", "read"))
     for agent_id, tools in data["permissions"].items():
         await registry.set_permissions(pool, agent_id, tools)
 
@@ -136,6 +137,7 @@ class ToolIn(BaseModel):
     input_schema: dict
     timeout_ms: int | None = Field(default=None, gt=0, le=600_000)
     filters: dict | None = None     # {"input": [...], "output": [...]}; leave out for the defaults
+    risk: Literal["read", "write", "destructive"] = "read"     # destructive: each call waits for approval
 
 
 @app.post("/tools", status_code=201)
@@ -147,7 +149,7 @@ async def register_tool(body: ToolIn, request: Request):
     if body.filters is not None and (problem := filters.config_problem(body.filters)):
         return error(400, "invalid_filters", problem)
     await registry.upsert_tool(request.app.state.ctx.pool, body.name, body.url, body.input_schema, body.timeout_ms,
-                               body.filters)
+                               body.filters, body.risk)
     return {"name": body.name}
 
 
@@ -258,9 +260,30 @@ async def call_tool(tool_name: str, request: Request, x_agent_id: str = Header()
     admitted = await calls.admit(ctx, x_agent_id, tool, idempotency_key, tool_input, actions)
     if isinstance(admitted, calls.Reply):
         return send(admitted)
-    if admitted.new:
+    if admitted.new and tool.risk != "destructive":    # a destructive call waits for a person to approve it
         await calls.run(ctx, admitted.call_id, tool, tool_input, attempt=1)
     return send(await calls.wait_for_reply(ctx, admitted.call_id, calls.max_call_seconds(ctx.settings, tool)))
+
+
+@app.get("/calls/{call_id}")
+async def read_call(call_id: uuid.UUID, request: Request, x_agent_id: str = Header()):
+    """The final reply once the call is finished, else 202 with its state. Only the agent that made the
+    call may read it; to anyone else it doesn't exist, so call IDs can't be probed."""
+    ctx: calls.Ctx = request.app.state.ctx
+    if not await calls.owned_by(ctx.pool, call_id, x_agent_id):
+        return error(404, "call_not_found", "No call with this ID for this agent.")
+    return send(await calls.wait_for_reply(ctx, call_id, max_wait_s=0))
+
+
+@app.post("/calls/{call_id}/{decision}")
+async def decide(call_id: uuid.UUID, decision: Literal["approve", "reject"], request: Request,
+                 x_approver_id: str | None = Header(default=None)):
+    """A person approves or rejects a call to a destructive tool."""
+    if not is_admin(request):
+        return error(401, "admin_only", "Send a valid X-Admin-Token header.")
+    if x_approver_id is None or not AGENT_ID.fullmatch(x_approver_id):
+        return error(400, "bad_approver_id", "Send X-Approver-Id: 1-128 characters, letters, digits and . _ : -")
+    return send(await calls.decide(request.app.state.ctx, call_id, x_approver_id, decision))
 
 
 @app.get("/audit/verify")

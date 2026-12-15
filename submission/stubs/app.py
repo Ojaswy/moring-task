@@ -97,6 +97,15 @@ async def whoami(request: Request):
     return {"authorization": request.headers.get("authorization")}
 
 
+@app.post("/destructive")
+async def destructive(request: Request):
+    """Pretends to delete the record `record_id`. Nothing is deleted; the gateway asks a person first."""
+    key = received("destructive", request)
+    body = await request.json()
+    effects["destructive"].append(key)
+    return {"deleted": body.get("record_id")}
+
+
 @app.get("/stats/{tool}")
 def stats(tool: str, key: str | None = None):
     seen = [hit for hit in attempts[tool] if key is None or hit["key"] == key]

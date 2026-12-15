@@ -76,9 +76,21 @@
           {"name": "pii_mask"}
         ]
       }
+    },
+    {
+      "name": "destructive",
+      "url": "http://stubs:9000/destructive",
+      "risk": "destructive",
+      "input_schema": {
+        "description": "Delete a record by record_id. Each call waits until a person approves or rejects it.",
+        "type": "object",
+        "properties": {"record_id": {"type": "string", "minLength": 1, "maxLength": 128}},
+        "required": ["record_id"],
+        "additionalProperties": false
+      }
     }
   ],
   "permissions": {
-    "demo-agent": ["echo", "slow", "flaky", "pii", "hostile"]
+    "demo-agent": ["echo", "slow", "flaky", "pii", "hostile", "destructive"]
   }
 }
