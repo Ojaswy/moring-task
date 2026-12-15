@@ -81,10 +81,14 @@ def input_problem(schema: dict, value: object) -> tuple[str, str] | None:
 
 
 async def upsert_tool(pool: asyncpg.Pool, name: str, url: str, input_schema: dict, timeout_ms: int | None,
-                      filters: dict | None, risk: str) -> None:
-    await pool.execute(  # a new URL drops the credential, so it can never be sent to a different host
-        "INSERT INTO tools (name, url, input_schema, timeout_ms, filters, risk) VALUES ($1, $2, $3, $4, $5, $6)"
-        " ON CONFLICT (name) DO UPDATE SET url = $2, input_schema = $3, timeout_ms = $4, filters = $5, risk = $6,"
+                      filters: dict | None, risk: str | None) -> None:
+    """risk None keeps a tool's current risk ('read' for a new tool), so re-registering a destructive
+    tool can't silently drop its approval step. A new URL drops the credential, so it can never be
+    sent to a different host."""
+    await pool.execute(
+        "INSERT INTO tools (name, url, input_schema, timeout_ms, filters, risk)"
+        " VALUES ($1, $2, $3, $4, $5, COALESCE($6, 'read')) ON CONFLICT (name) DO UPDATE SET"
+        " url = $2, input_schema = $3, timeout_ms = $4, filters = $5, risk = COALESCE($6, tools.risk),"
         " credential_enc = CASE WHEN tools.url = $2 THEN tools.credential_enc END",
         name, url, input_schema, timeout_ms, filters, risk,
     )

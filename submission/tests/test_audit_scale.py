@@ -142,3 +142,24 @@ def test_a_forged_checkpoint_is_reported_and_a_full_verify_replaces_it(gateway):
     sql("UPDATE audit_checkpoint SET (seq, mac, sig) = (SELECT seq, mac, sig FROM audit_head)")  # a head signature
     assert verify_fast(gateway) == {"ok": False, "seq": None, "reason": "checkpoint_signature_invalid"}
     assert verify(gateway)["ok"] and verify_fast(gateway)["ok"]
+
+
+def test_a_full_verify_catches_a_head_rolled_back_behind_the_checkpoint(gateway):
+    """Delete the newest records and set the head back to an older, genuinely signed copy: the chain
+    itself still checks out, but the checkpoint is ahead of the head, so the default verify reports it."""
+    from conftest import TEST_SETTINGS
+    from gateway.audit import head_sig
+    a_few_records(gateway)
+    assert verify(gateway)["ok"] is True                       # sets the checkpoint at the current head
+    head = sql("SELECT seq, mac, sig FROM audit_head")[0]
+    older = sql("SELECT seq, mac FROM audit WHERE seq = $1", head["seq"] - 2)[0]
+    with deleted("seq > $1", older["seq"]):
+        sql("UPDATE audit_head SET seq = $1, mac = $2, sig = $3", older["seq"], older["mac"],
+            head_sig(TEST_SETTINGS["AUDIT_KEY"].encode(), older["seq"], older["mac"]))
+        try:
+            result = verify(gateway)
+        finally:
+            sql("UPDATE audit_head SET seq = $1, mac = $2, sig = $3", head["seq"], head["mac"], head["sig"])
+    assert result == {"ok": False, "seq": older["seq"] + 1, "reason": "newest_records_missing",
+                      "missing_through": head["seq"]}
+    assert verify(gateway)["ok"] is True

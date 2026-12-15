@@ -161,7 +161,8 @@ async def run(ctx: Ctx, call_id: uuid.UUID, tool: Tool, tool_input: dict, attemp
         outcome = await _send(ctx, tool, call_id, tool_input, attempt)
         if outcome.ok:
             outcome = await _filter_output(tool, outcome)
-        if outcome.ok or not outcome.retry or attempt >= ctx.settings.max_attempts:
+        # A destructive call is never retried: one approval allows at most one request to the tool.
+        if outcome.ok or not outcome.retry or attempt >= ctx.settings.max_attempts or tool.risk == "destructive":
             await finish(ctx, call_id, attempt, outcome)
             return
         delay = ctx.settings.backoff_base_ms * 2 ** (attempt - 1) / 1000
@@ -334,8 +335,8 @@ async def decide(ctx: Ctx, call_id: uuid.UUID, approver_id: str, decision: str) 
     expiry sweep, the only one that counts. An approved call becomes `pending`: the recovery loop runs it."""
     async with ctx.pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
-            "SELECT agent_id, tool, state, approval_expires_at, approval_expires_at <= clock_timestamp() AS expired"
-            " FROM calls WHERE id = $1 FOR UPDATE",
+            "SELECT agent_id, tool, state, input, created_at, approval_expires_at,"
+            " approval_expires_at <= clock_timestamp() AS expired FROM calls WHERE id = $1 FOR UPDATE",
             call_id,
         )
         if row is None:
@@ -365,8 +366,8 @@ async def expire(ctx: Ctx, call_id: uuid.UUID) -> bool:
     """Reject a call nobody approved in time. False if a decision got to it first."""
     async with ctx.pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(  # the fence, as in finish(): only a call still waiting and overdue
-            "SELECT agent_id, tool, approval_expires_at FROM calls WHERE id = $1 AND state = 'pending_approval'"
-            " AND approval_expires_at <= clock_timestamp() FOR UPDATE",
+            "SELECT agent_id, tool, input, created_at, approval_expires_at FROM calls WHERE id = $1"
+            " AND state = 'pending_approval' AND approval_expires_at <= clock_timestamp() FOR UPDATE",
             call_id,
         )
         if row is None:
@@ -389,7 +390,8 @@ async def _end_unapproved(conn: asyncpg.Connection, settings: Settings, call_id:
         call_id, json.dumps(payload),
     )
     await audit.append(conn, settings.audit_key, event=event, agent_id=row["agent_id"], tool=row["tool"],
-                       call_id=str(call_id), body=audit_body)
+                       call_id=str(call_id), body={**audit_body, "input": filters.mask(row["input"]),
+                                                   "created_at": row["created_at"]})
 
 
 # --- Recovery: what a restarted (or any other) gateway does about unfinished calls --------------

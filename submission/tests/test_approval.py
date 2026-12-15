@@ -113,7 +113,9 @@ def test_a_rejected_call_never_runs_and_the_agent_gets_the_rejection(gateway, st
     assert rejected.json() == {"call_id": call_id, "state": "rejected"}
     assert (reply.status_code, reply.json()["error"]["code"]) == (403, "approval_rejected")
     assert replay.content == reply.content
-    assert audit_rows(call_id) == [("call_rejected", {"approver_id": HUMAN, "decision": "reject"})]
+    [(event, body)] = audit_rows(call_id)
+    assert (event, body["approver_id"], body["decision"], body["input"]) == (
+        "call_rejected", HUMAN, "reject", {"record_id": "rec-4"})
     assert stub_stats(stubs, "destructive", call_id)["attempts"] == 0
 
 
@@ -168,3 +170,36 @@ def test_a_tool_risk_must_be_read_write_or_destructive(gateway, stubs):
     response = httpx.post(f"{gateway.url}/tools", headers=ADMIN, json={
         "name": "t_risky", "url": f"{stubs.url}/echo", "input_schema": {"type": "object"}, "risk": "dangerous"})
     assert (response.status_code, response.json()["error"]["code"]) == (400, "bad_request")
+
+
+# --- From the review ----------------------------------------------------------------------------------
+
+def test_an_approved_destructive_call_is_never_retried(gateway, stubs):
+    """One approval allows at most one request: a failing destructive tool isn't tried again."""
+    httpx.post(f"{gateway.url}/tools", headers=ADMIN, json={
+        "name": "t_destructive_flaky", "url": f"{stubs.url}/flaky", "risk": "destructive",
+        "input_schema": SEED_TOOLS["flaky"]["input_schema"]}).raise_for_status()
+    agent = new_agent(gateway, "t_destructive_flaky")
+    call_id = call(gateway.url, agent, "t_destructive_flaky", {"always_fail": True}).json()["call_id"]
+
+    assert decide(gateway.url, call_id, "approve", HUMAN).status_code == 200
+    final = wait_for(lambda: (r := read(gateway.url, agent, call_id)).status_code != 202 and r)
+
+    assert (final.status_code, final.json()["attempts"]) == (502, 1)
+    assert stub_stats(stubs, "flaky", call_id)["attempts"] == 1
+
+
+def test_registering_a_destructive_tool_again_without_risk_keeps_its_approval_step(gateway, stubs):
+    seed = SEED_TOOLS["destructive"]
+    httpx.post(f"{gateway.url}/tools", headers=ADMIN, json={      # no "risk" this time
+        "name": TOOL, "url": f"{stubs.url}/destructive", "input_schema": seed["input_schema"]}).raise_for_status()
+    response = call(gateway.url, new_agent(gateway, TOOL), TOOL, {"record_id": "r-kept"})
+    assert (response.status_code, response.json()["state"]) == (202, "pending_approval")
+
+
+def test_a_rejected_call_is_audited_with_its_masked_input(gateway):
+    agent = new_agent(gateway, TOOL)
+    call_id = call(gateway.url, agent, TOOL, {"record_id": "owner jane@example.com"}).json()["call_id"]
+    assert decide(gateway.url, call_id, "reject", HUMAN).status_code == 200
+    rejected = dict(audit_rows(call_id))["call_rejected"]
+    assert rejected["input"] == {"record_id": "owner [email]"} and rejected["created_at"]

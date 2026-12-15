@@ -77,7 +77,7 @@ async def seed(pool, path: Path) -> None:
     data = json.loads(path.read_text().replace(SEED_STUBS, stubs_url))
     for tool in data["tools"]:
         await registry.upsert_tool(pool, tool["name"], tool["url"], tool["input_schema"], tool.get("timeout_ms"),
-                                   tool.get("filters"), tool.get("risk", "read"))
+                                   tool.get("filters"), tool.get("risk"))
     for agent_id, tools in data["permissions"].items():
         await registry.set_permissions(pool, agent_id, tools)
 
@@ -140,7 +140,8 @@ class ToolIn(BaseModel):
     input_schema: dict
     timeout_ms: int | None = Field(default=None, gt=0, le=600_000)
     filters: dict | None = None     # {"input": [...], "output": [...]}; leave out for the defaults
-    risk: Literal["read", "write", "destructive"] = "read"     # destructive: each call waits for approval
+    risk: Literal["read", "write", "destructive"] | None = None  # destructive: each call waits for approval;
+                                                                  # leave out to keep the current one
 
 
 @app.post("/tools", status_code=201)
@@ -275,7 +276,7 @@ async def read_call(call_id: uuid.UUID, request: Request, x_agent_id: str = Head
     """The final reply once the call is finished, else 202 with its state. Only the agent that made the
     call may read it; to anyone else it doesn't exist, so call IDs can't be probed."""
     ctx: calls.Ctx = request.app.state.ctx
-    if not await calls.owned_by(ctx.pool, call_id, x_agent_id):
+    if not AGENT_ID.fullmatch(x_agent_id) or not await calls.owned_by(ctx.pool, call_id, x_agent_id):
         return error(404, "call_not_found", "No call with this ID for this agent.")
     return send(await calls.wait_for_reply(ctx, call_id, max_wait_s=0))
 
@@ -298,7 +299,8 @@ AUDIT_PARAMS = {"agent", "tool", "since", "until", "after", "limit"}
 async def read_audit(request: Request, agent: str | None = Query(default=None, pattern=f"^{AGENT_ID.pattern}$"),
                      tool: str | None = Query(default=None, pattern=f"^{TOOL_NAME.pattern}$"),
                      since: AwareDatetime | None = None, until: AwareDatetime | None = None,
-                     after: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=1000)):
+                     after: int = Query(default=0, ge=0, le=2**63 - 1),
+                     limit: int = Query(default=100, ge=1, le=1000)):
     """Admins only: the log holds every agent's activity."""
     if not is_admin(request):
         return error(401, "admin_only", "Send a valid X-Admin-Token header.")
@@ -312,5 +314,10 @@ async def read_audit(request: Request, agent: str | None = Query(default=None, p
 
 @app.get("/audit/verify")
 async def verify_audit(request: Request, mode: Literal["full", "fast"] = "full"):
+    """Open, as the brief fixes it, but one at a time: a flood of full walks can't pile up."""
     ctx: calls.Ctx = request.app.state.ctx
-    return await audit.verify(ctx.pool, ctx.settings.audit_key, fast=mode == "fast")
+    async with VERIFY_ONE_AT_A_TIME:
+        return await audit.verify(ctx.pool, ctx.settings.audit_key, fast=mode == "fast")
+
+
+VERIFY_ONE_AT_A_TIME = asyncio.Lock()

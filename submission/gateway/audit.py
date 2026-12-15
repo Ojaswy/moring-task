@@ -113,7 +113,7 @@ def _broken(seq: int | None, reason: str) -> dict:
     return {"ok": False, "seq": seq, "reason": reason}
 
 
-async def verify(pool: asyncpg.Pool, key: bytes, *, fast: bool = False, batch: int = 5000) -> dict:
+async def verify(pool: asyncpg.Pool, key: bytes, *, fast: bool = False, batch: int = 500) -> dict:
     """Check the chain in one snapshot. Returns {"ok": True, "records": n, "checked": k} or the first problem.
 
     Full mode (the default) walks every record, and when it passes records a signed checkpoint.
@@ -127,7 +127,7 @@ async def verify(pool: asyncpg.Pool, key: bytes, *, fast: bool = False, batch: i
                 return _broken(None, "head_missing")
             if not _same(head["sig"], head_sig(key, head["seq"], head["mac"])):
                 return _broken(None, "head_signature_invalid")
-            start = await _checkpoint(conn, key) if fast else (0, GENESIS)
+            start = await _checkpoint(conn, key) if fast else await _rolled_back(conn, key, head)
             if isinstance(start, dict):
                 return start
             result = await _walk(conn, key, head, *start, batch)
@@ -139,6 +139,17 @@ async def verify(pool: asyncpg.Pool, key: bytes, *, fast: bool = False, batch: i
                 head["seq"], head["mac"], checkpoint_sig(key, head["seq"], head["mac"]),
             )
     return result
+
+
+async def _rolled_back(conn: asyncpg.Connection, key: bytes, head: asyncpg.Record) -> tuple[int, str] | dict:
+    """Full mode starts at the beginning, but first: a genuine checkpoint past the head means the newest
+    records were deleted and the head set back to an older signed copy. Report it rather than let this
+    verify pass and overwrite the evidence. (Batches of 500 keep hashing from stalling other requests.)"""
+    checkpoint = await conn.fetchrow("SELECT seq, mac, sig FROM audit_checkpoint WHERE id = 1")
+    if (checkpoint and checkpoint["seq"] > head["seq"]
+            and _same(checkpoint["sig"], checkpoint_sig(key, checkpoint["seq"], checkpoint["mac"]))):
+        return _broken(head["seq"] + 1, "newest_records_missing") | {"missing_through": checkpoint["seq"]}
+    return 0, GENESIS
 
 
 async def _checkpoint(conn: asyncpg.Connection, key: bytes) -> tuple[int, str] | dict:
